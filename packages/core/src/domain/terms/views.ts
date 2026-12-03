@@ -68,12 +68,41 @@ export async function listTerms(db: Database, dict: Dict, opts: ListOpts): Promi
   const limit = opts.limit ?? 50; const offset = opts.cursor ? Number(opts.cursor) || 0 : 0;
   const total = Number((await db.get<{ n: number }>(`SELECT count(*) AS n ${BASE} WHERE ${where}`, params))?.n ?? 0);
   const rows = await db.all<ListRow>(`SELECT ${TERM_COLS.split(', ').map(c => 'tm.' + c).join(', ')}, c.id AS card_id, c.due, c.lapses, c.stability, (SELECT count(DISTINCT document_id) FROM term_contexts tc WHERE tc.term_id = tm.id AND tc.document_id IS NOT NULL AND tc.deleted_at IS NULL) AS doc_count ${BASE} WHERE ${where} ORDER BY ${order} LIMIT ? OFFSET ?`, [...params, limit, offset]);
-  const items = await Promise.all(rows.map(r => toTerm(db, dict, r)));
-  const counts: Record<string, number> = {};
-  for (const view of VIEWS) {
-    const w = viewWhere(view, t);
-    counts[view] = Number((await db.get<{ n: number }>(`SELECT count(*) AS n ${BASE} WHERE tm.deleted_at IS NULL AND ${w.where}`, w.params))?.n ?? 0);
+  const ids = rows.map(r => r.id);
+  const formsByTerm = new Map<string, string[]>();
+  const tagsByTerm = new Map<string, string[]>();
+  if (ids.length) {
+    const ph = ids.map(() => '?').join(',');
+    const [formRows, tagRows] = await Promise.all([
+      db.all<{ term_id: string; form: string }>(`SELECT term_id, form FROM term_forms WHERE term_id IN (${ph}) ORDER BY term_id, encounter_count DESC`, ids),
+      db.all<{ term_id: string; name: string }>(`SELECT DISTINCT tc.term_id, tg.name FROM term_contexts tc JOIN document_tags dt ON dt.document_id = tc.document_id AND dt.deleted_at IS NULL JOIN tags tg ON tg.id = dt.tag_id WHERE tc.term_id IN (${ph}) AND tc.deleted_at IS NULL`, ids),
+    ]);
+    for (const f of formRows) { const a = formsByTerm.get(f.term_id) ?? []; a.push(f.form); formsByTerm.set(f.term_id, a); }
+    for (const tg of tagRows) { const a = tagsByTerm.get(tg.term_id) ?? []; a.push(tg.name); tagsByTerm.set(tg.term_id, a); }
   }
+  const items = await Promise.all(rows.map(r => toTerm(db, dict, r, {
+    withDict: true,
+    preloadedForms: formsByTerm.get(r.id) ?? [],
+    preloadedTags: tagsByTerm.get(r.id) ?? [],
+  })));
+  const dayStart = startOfToday(t), dayEnd = dayStart + DAY;
+  const cRow = await db.get<Record<View, number>>(
+    `SELECT
+      COALESCE(SUM(CASE WHEN tm.in_wordbook = 1 AND tm.status BETWEEN 0 AND 4 THEN 1 ELSE 0 END), 0) AS "all",
+      COALESCE(SUM(CASE WHEN tm.in_wordbook = 1 AND tm.status BETWEEN 0 AND 4 AND c.id IS NOT NULL AND c.suspended = 0 AND c.due < ? THEN 1 ELSE 0 END), 0) AS due,
+      COALESCE(SUM(CASE WHEN tm.in_wordbook = 1 AND tm.status BETWEEN 0 AND 4 AND c.id IS NOT NULL AND c.suspended = 0 AND c.due < ? THEN 1 ELSE 0 END), 0) AS late,
+      COALESCE(SUM(CASE WHEN tm.in_wordbook = 1 AND tm.status BETWEEN 0 AND 4 AND tm.created_at >= ? THEN 1 ELSE 0 END), 0) AS "new",
+      COALESCE(SUM(CASE WHEN tm.in_wordbook = 1 AND tm.status BETWEEN 0 AND 4 AND c.lapses >= 3 THEN 1 ELSE 0 END), 0) AS leech,
+      COALESCE(SUM(CASE WHEN tm.in_wordbook = 1 AND tm.status BETWEEN 0 AND 1 AND tm.encounter_count >= 5 THEN 1 ELSE 0 END), 0) AS stuck,
+      COALESCE(SUM(CASE WHEN tm.in_wordbook = 1 AND tm.status BETWEEN 0 AND 4 AND tm.last_seen_at IS NOT NULL AND tm.last_seen_at < ? THEN 1 ELSE 0 END), 0) AS stale,
+      COALESCE(SUM(CASE WHEN tm.status = 98 THEN 1 ELSE 0 END), 0) AS ignored,
+      COALESCE(SUM(CASE WHEN tm.status = 97 THEN 1 ELSE 0 END), 0) AS known,
+      COALESCE(SUM(CASE WHEN tm.status = 5 THEN 1 ELSE 0 END), 0) AS mastered
+    ${BASE} WHERE tm.deleted_at IS NULL`,
+    [dayEnd, dayStart, t - 7 * DAY, t - 30 * DAY],
+  );
+  const counts: Record<string, number> = {};
+  for (const view of VIEWS) counts[view] = Number(cRow?.[view] ?? 0);
   return { items, total, cursor: offset + rows.length < total ? String(offset + rows.length) : undefined, counts };
 }
 
@@ -81,14 +110,14 @@ export async function toTerm(
   db: Database,
   dict: Dict,
   r: ListRow | TermRow,
-  opts: { withDict?: boolean; preloadedEntry?: DictEntry | null; preloadedCard?: { card_id: string; due: number; lapses: number; stability: number } | null } = { withDict: true },
+  opts: { withDict?: boolean; preloadedEntry?: DictEntry | null; preloadedCard?: { card_id: string; due: number; lapses: number; stability: number } | null; preloadedForms?: string[]; preloadedTags?: string[] } = { withDict: true },
 ): Promise<Term> {
-  const forms = (await db.all<{ form: string }>('SELECT form FROM term_forms WHERE term_id = ? ORDER BY encounter_count DESC', [r.id])).map(f => f.form);
+  const forms = opts.preloadedForms ?? (await db.all<{ form: string }>('SELECT form FROM term_forms WHERE term_id = ? ORDER BY encounter_count DESC', [r.id])).map(f => f.form);
   const entry = opts.preloadedEntry !== undefined ? (opts.preloadedEntry ?? undefined) : (opts.withDict !== false && r.kind === 'word' ? await dict.lookup(r.text) : undefined);
-  const tags = (await db.all<{ name: string }>('SELECT DISTINCT tg.name FROM term_contexts tc JOIN document_tags dt ON dt.document_id = tc.document_id AND dt.deleted_at IS NULL JOIN tags tg ON tg.id = dt.tag_id WHERE tc.term_id = ? AND tc.deleted_at IS NULL', [r.id])).map(x => x.name);
+  const tags = opts.preloadedTags ?? (await db.all<{ name: string }>('SELECT DISTINCT tg.name FROM term_contexts tc JOIN document_tags dt ON dt.document_id = tc.document_id AND dt.deleted_at IS NULL JOIN tags tg ON tg.id = dt.tag_id WHERE tc.term_id = ? AND tc.deleted_at IS NULL', [r.id])).map(x => x.name);
   const card = opts.preloadedCard !== undefined
     ? (opts.preloadedCard ?? undefined)
-    : ('card_id' in r && r.card_id ? r : await db.get<{ card_id: string; due: number; lapses: number; stability: number }>('SELECT id AS card_id, due, lapses, stability FROM cards WHERE term_id = ? AND deleted_at IS NULL', [r.id]));
+    : ('card_id' in r ? (r.card_id ? r : undefined) : await db.get<{ card_id: string; due: number; lapses: number; stability: number }>('SELECT id AS card_id, due, lapses, stability FROM cards WHERE term_id = ? AND deleted_at IS NULL', [r.id]));
   const doc_count = 'doc_count' in r ? Number(r.doc_count) : Number((await db.get<{ n: number }>('SELECT count(DISTINCT document_id) AS n FROM term_contexts WHERE term_id = ? AND document_id IS NOT NULL AND deleted_at IS NULL', [r.id]))?.n ?? 0);
   return {
     id: r.id, kind: r.kind, text: r.text, display: r.text_display, ipa: entry?.phonetic, meaning: r.meaning ?? fullMeaning(entry?.translation) ?? '', short_gloss: r.short_gloss ?? undefined,

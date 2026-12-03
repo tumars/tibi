@@ -55,6 +55,7 @@ interface Live {
 export class PiEngine implements AgentEngine {
   readonly id = 'pi';
   private live = new Map<string, Live>();
+  private creating = new Set<string>();
   private runtime?: Promise<ModelRuntime>;
   private timer?: ReturnType<typeof setInterval>;
   private readonly maxLive: number;
@@ -70,6 +71,7 @@ export class PiEngine implements AgentEngine {
 
   async run(req: EngineRun): Promise<EngineOutcome> {
     const key = req.conversation_id;
+    if (key && this.creating.has(key)) return { status: 'error', error: '这段对话正在回答' };
     let live = key ? this.live.get(key) : undefined;
     if (live && (live.run || live.stale || live.version !== req.config.version || live.lastId !== req.lastMessageId)) {
       if (live.run) return { status: 'error', error: '这段对话正在回答' };
@@ -77,9 +79,13 @@ export class PiEngine implements AgentEngine {
       live = undefined;
     }
     if (req.signal.aborted) return { status: 'aborted' };
-    live ??= await this.create(req, key);
+    const freshlyCreated = !live;
+    if (!live) {
+      if (key) this.creating.add(key);
+      try { live = await this.create(req, key); } finally { if (key) this.creating.delete(key); }
+    }
     if (req.signal.aborted) {
-      if (!key) this.drop(live);
+      this.drop(live);
       return { status: 'aborted' };
     }
     if (key) this.live.set(key, live);
@@ -90,7 +96,7 @@ export class PiEngine implements AgentEngine {
     req.signal.addEventListener('abort', onAbort, { once: true });
     let outcome: EngineOutcome = { status: 'error', error: '模型没有回复' };
     try {
-      await this.useModel(live, req);
+      if (!freshlyCreated) await this.useModel(live, req);
       if (req.signal.aborted) { outcome = { status: 'aborted' }; return outcome; }
       const text = typeof req.input === 'string' ? req.input : req.input.map(p => p.text).join('\n\n');
       try { await live.session.prompt(text); } catch (e) { run.stopError ??= e instanceof Error ? e.message : String(e); }
@@ -155,9 +161,9 @@ export class PiEngine implements AgentEngine {
   private evict() {
     const now = Date.now();
     const idle = [...this.live.values()].filter(l => !l.run).sort((a, b) => a.lastUsed - b.lastUsed);
-    for (const l of idle) if (now - l.lastUsed > this.idleMs) this.drop(l);
-    const rest = [...this.live.values()].filter(l => !l.run).sort((a, b) => a.lastUsed - b.lastUsed);
-    while (this.live.size > this.maxLive && rest.length) this.drop(rest.shift()!);
+    for (const l of idle) {
+      if (now - l.lastUsed > this.idleMs || this.live.size > this.maxLive) this.drop(l);
+    }
   }
 
   private getRuntime(): Promise<ModelRuntime> {
@@ -272,7 +278,7 @@ export class PiEngine implements AgentEngine {
           const firstKept = live.session.sessionManager.getEntry(r.firstKeptEntryId) as { id: string; message?: object } | undefined;
           const first_kept_id = (firstKept?.message && live.rowOf.get(firstKept.message)) ?? live.rowOfEntry.get(r.firstKeptEntryId) ?? firstKept?.id ?? r.firstKeptEntryId;
           const latest = [...live.session.sessionManager.getEntries()].reverse().find(e => e.type === 'compaction') as Record<string, unknown> | undefined;
-          const { id: _id, parentId: _p, timestamp: _t, type: _ty, ...entry } = latest ?? {};
+          const { id: _id, parentId: _p, timestamp: _t, type: _ty, firstKeptEntryId: _fk, tokensBefore: _tb, ...entry } = latest ?? {};
           const body: CompactionBody = { ...entry, summary: r.summary, first_kept_id, tokens_before: r.tokensBefore };
           persist(async () => { const id = await hooks.onMessage({ role: 'compaction', body, usage: r.usage }); live.lastId = id; });
         }

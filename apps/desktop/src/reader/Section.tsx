@@ -9,12 +9,13 @@ import { tl } from '../lib/i18n';
 export type Mode = 'all' | 'new' | 'clean';
 
 /** 按 blocks 渲染一节：代码块原样、图片按地址显示、句子按 token 着色（01 §2）；电台单集支持发言人、时间戳、盲听模糊与点句跳转 */
-export const SectionView = memo(function SectionView({ content, mode, gloss, overrides, selected, translations, onWord, onSentenceMenu, episode, blindMode, revealedIds, onSeekSentence, onRevealSentence }: {
+export const SectionView = memo(function SectionView({ content, mode, gloss, overrides, selected, translations, onWord, onSentenceMenu, episode, audioReady = true, blindMode, revealedIds, onSeekSentence, onRevealSentence }: {
   content: SectionContent; mode: Mode; gloss: boolean; overrides: Map<string, Status>; selected?: { sentence: string; s: number };
   translations: boolean;
   onWord: (ev: React.MouseEvent<HTMLSpanElement>, word: string, lemma: string, sentence: Sentence, s: number) => void;
   onSentenceMenu?: (sentence: Sentence, element: HTMLElement) => void;
   episode?: boolean;
+  audioReady?: boolean;
   blindMode?: boolean;
   revealedIds?: string[];
   onSeekSentence?: (sentence: Sentence) => void;
@@ -64,10 +65,10 @@ export const SectionView = memo(function SectionView({ content, mode, gloss, ove
         >
           {episode && sent.start_ms != null && onSeekSentence && (
             <button
-              className="sent-play"
+              className={`sent-play${audioReady ? '' : ' locked'}`}
               tabIndex={-1}
-              aria-label={tl('从这句开始播放')}
-              title={tl('从 {t} 播放', { t: fmtClock(sent.start_ms) })}
+              aria-label={audioReady ? tl('从这句开始播放') : tl('请先下载音频后再播放')}
+              title={audioReady ? tl('从 {t} 播放', { t: fmtClock(sent.start_ms) }) : tl('请先下载音频后再播放')}
               onMouseDown={e => e.preventDefault()}
               onClick={e => { e.stopPropagation(); onSeekSentence(sent); }}
             >
@@ -116,7 +117,7 @@ export const SectionView = memo(function SectionView({ content, mode, gloss, ove
           <div className="ep-pmeta">
             {showSpeaker && <span className="ep-speaker">{speaker}</span>}
             {paraTime != null && (
-              <button className="ep-ts" onClick={() => first && onSeekSentence?.(first)} title={tl('跳到 {t}', { t: fmtClock(paraTime) })}>
+              <button className={`ep-ts${audioReady ? '' : ' locked'}`} onClick={() => first && onSeekSentence?.(first)} title={audioReady ? tl('跳到 {t}', { t: fmtClock(paraTime) }) : tl('请先下载音频后再播放')}>
                 {fmtClock(paraTime)}
               </button>
             )}

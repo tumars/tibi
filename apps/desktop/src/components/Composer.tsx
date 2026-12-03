@@ -41,7 +41,7 @@ export function SlashMenu({ menu, cur, setCur, pick }: { menu: SlashAction[]; cu
   return (
     <div className="slashmenu" role="listbox" aria-label={tl('选择要做的事')}>
       <div className="mh">{tl('选择要做的事')}</div>
-      {menu.map((a, i) => { const I = ACTION_ICONS[a.id]; return <div key={a.id} className={`mi${i === cur ? ' on' : ''}`} role="option" aria-selected={i === cur} onMouseMove={() => setCur(i)} onMouseDown={e => { e.preventDefault(); pick(a); }}>
+      {menu.map((a, i) => { const I = ACTION_ICONS[a.id]; return <div key={a.id} className={`mi${i === cur ? ' on' : ''}`} role="option" aria-selected={i === cur} onMouseEnter={() => setCur(i)} onMouseDown={e => { e.preventDefault(); pick(a); }}>
         <I size={15} /><b>{a.title}</b><span>{a.desc}</span>
       </div>; })}
     </div>

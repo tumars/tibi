@@ -1,5 +1,6 @@
 import type { TimedSegment } from '@tibi/core';
 import { useSyncExternalStore } from 'react';
+import { tl } from './i18n';
 import { rpc } from '../rpc';
 import {
   DEFAULT_LOCAL_ASR_MODEL,
@@ -129,6 +130,8 @@ export async function clearLocalAsrCache(modelId?: LocalAsrModelId): Promise<num
   let deleted = 0;
   if (worker) {
     worker.postMessage({ type: 'dispose' } satisfies WhisperWorkerIn);
+    activeLoadedModel = undefined;
+    loadingByModel.clear();
   }
   if (typeof caches !== 'undefined') {
     try {
@@ -155,6 +158,7 @@ export async function clearLocalAsrCache(modelId?: LocalAsrModelId): Promise<num
 
 let worker: Worker | undefined;
 let jobSeq = 0;
+let activeLoadedModel: LocalAsrModelId | undefined;
 const loadingByModel = new Map<LocalAsrModelId, Promise<void>>();
 const downloadSubs = new Map<LocalAsrModelId, Set<(pct: number) => void>>();
 const loadWaiters = new Map<LocalAsrModelId, { resolve: () => void; reject: (e: Error) => void }[]>();
@@ -176,6 +180,7 @@ function getWorker(): Worker {
         return;
       }
       if (m.type === 'loaded') {
+        activeLoadedModel = m.modelId;
         markDownloaded(m.modelId, true);
         const list = loadWaiters.get(m.modelId) ?? [];
         loadWaiters.delete(m.modelId);
@@ -193,12 +198,13 @@ function getWorker(): Worker {
         return;
       }
       if (m.type === 'error') {
-        const err = new Error(m.message || '本地转写失败');
+        const err = new Error(m.message || tl('本地转写失败'));
         if (m.id !== undefined) {
           const j = jobs.get(m.id);
           jobs.delete(m.id);
           j?.reject(err);
         } else if (m.modelId) {
+          if (activeLoadedModel === m.modelId) activeLoadedModel = undefined;
           const list = loadWaiters.get(m.modelId) ?? [];
           loadWaiters.delete(m.modelId);
           for (const w of list) w.reject(err);
@@ -206,10 +212,11 @@ function getWorker(): Worker {
       }
     };
     worker.onerror = e => {
-      const err = new Error(e.message || 'Whisper Worker 启动失败');
+      const err = new Error(e.message || tl('Whisper Worker 启动失败'));
       for (const list of loadWaiters.values()) for (const w of list) w.reject(err);
       loadWaiters.clear();
       loadingByModel.clear();
+      activeLoadedModel = undefined;
       for (const j of jobs.values()) j.reject(err);
       jobs.clear();
       worker?.terminate();
@@ -225,6 +232,11 @@ export function loadLocalAsr(modelId: LocalAsrModelId = cfg.model, onProgress?: 
     let set = downloadSubs.get(modelId);
     if (!set) { set = new Set(); downloadSubs.set(modelId, set); }
     set.add(onProgress);
+  }
+  // Worker 同时只保留一个模型实例；切换模型时清除旧模型的已加载缓存，防止切回时跳过重载
+  if (activeLoadedModel && activeLoadedModel !== modelId) {
+    loadingByModel.delete(activeLoadedModel);
+    activeLoadedModel = undefined;
   }
   let p = loadingByModel.get(modelId);
   if (!p) {
@@ -249,7 +261,7 @@ const TARGET_SAMPLE_RATE = 16_000;
 
 export async function decodeAudioTo16kMono(buf: ArrayBuffer): Promise<{ pcm: Float32Array; durationMs: number }> {
   const Ctx = globalThis.AudioContext ?? (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctx) throw new Error('当前环境不支持 Web Audio 解码');
+  if (!Ctx) throw new Error(tl('当前环境不支持 Web Audio 解码'));
   const ctx = new Ctx();
   try {
     const decoded = await ctx.decodeAudioData(buf);
@@ -278,11 +290,11 @@ const MAX_LOCAL_ASR_AUDIO_BYTES = 300 * 1024 * 1024;
 async function readLimitedResponse(res: Response): Promise<ArrayBuffer> {
   const hdrLen = Number(res.headers.get('content-length') ?? 0);
   if (Number.isFinite(hdrLen) && hdrLen > MAX_LOCAL_ASR_AUDIO_BYTES) {
-    throw new Error('本地音频超过 300 MB，无法离线转写');
+    throw new Error(tl('本地音频超过 300 MB，无法离线转写'));
   }
   if (!res.body) {
     const full = await res.arrayBuffer();
-    if (full.byteLength > MAX_LOCAL_ASR_AUDIO_BYTES) throw new Error('本地音频超过 300 MB，无法离线转写');
+    if (full.byteLength > MAX_LOCAL_ASR_AUDIO_BYTES) throw new Error(tl('本地音频超过 300 MB，无法离线转写'));
     return full;
   }
   const reader = res.body.getReader();
@@ -296,7 +308,7 @@ async function readLimitedResponse(res: Response): Promise<ArrayBuffer> {
       loaded += value.byteLength;
       if (loaded > MAX_LOCAL_ASR_AUDIO_BYTES) {
         await reader.cancel().catch(() => undefined);
-        throw new Error('本地音频超过 300 MB，无法离线转写');
+        throw new Error(tl('本地音频超过 300 MB，无法离线转写'));
       }
       parts.push(value);
     }
@@ -314,49 +326,49 @@ async function readLimitedResponse(res: Response): Promise<ArrayBuffer> {
 export async function fetchAudioArrayBuffer(audioUrl: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   const res = await fetch(audioUrl, { signal });
   if (res.status === 200) return readLimitedResponse(res);
-  if (res.status === 206) throw new Error('读取本地音频失败（返回了不完整的 206 分段）');
-  if (res.status !== 413) throw new Error(`读取本地音频失败（${res.status}）`);
+  if (res.status === 206) throw new Error(tl('读取本地音频失败（返回了不完整的 206 分段）'));
+  if (res.status !== 413) throw new Error(tl('读取本地音频失败（{v0}）', { v0: res.status }));
 
   const chunks: Uint8Array[] = [];
   let offset = 0;
   let total: number | undefined;
   while (total === undefined || offset < total) {
-    if (offset >= MAX_LOCAL_ASR_AUDIO_BYTES) throw new Error('本地音频超过 300 MB，无法离线转写');
+    if (offset >= MAX_LOCAL_ASR_AUDIO_BYTES) throw new Error(tl('本地音频超过 300 MB，无法离线转写'));
     const end = Math.min(offset + AUDIO_CHUNK_BYTES, MAX_LOCAL_ASR_AUDIO_BYTES) - 1;
     const part = await fetch(audioUrl, { signal, headers: { Range: `bytes=${offset}-${end}` } });
     if (part.status === 200) {
       // 服务端忽略 Range 返回整文件时：必须在首片时处理（且流式限额），绝不和已有分片混拼
-      if (chunks.length > 0) throw new Error('分段读取本地音频失败（响应模式切换）');
+      if (chunks.length > 0) throw new Error(tl('分段读取本地音频失败（响应模式切换）'));
       return readLimitedResponse(part);
     }
     if (part.status === 416 && total === undefined && chunks.length > 0) break;
-    if (part.status !== 206) throw new Error(`读取本地音频失败（${part.status}）`);
+    if (part.status !== 206) throw new Error(tl('读取本地音频失败（{v0}）', { v0: part.status }));
     const cr = part.headers.get('content-range');
     const m = cr && /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(cr.trim());
-    if (!m) throw new Error('分段读取本地音频失败（缺少 Content-Range）');
+    if (!m) throw new Error(tl('分段读取本地音频失败（缺少 Content-Range）'));
     const rangeStart = Number(m[1]);
     const rangeEnd = Number(m[2]);
     if (rangeStart !== offset || rangeEnd < rangeStart || rangeEnd > end) {
-      throw new Error('分段读取本地音频区间不一致');
+      throw new Error(tl('分段读取本地音频区间不一致'));
     }
     if (m[3] !== '*') {
       const parsedTotal = Number(m[3]);
-      if (!Number.isFinite(parsedTotal) || parsedTotal <= 0) throw new Error('分段读取本地音频总长无效');
-      if (parsedTotal > MAX_LOCAL_ASR_AUDIO_BYTES) throw new Error('本地音频超过 300 MB，无法离线转写');
-      if (total !== undefined && parsedTotal !== total) throw new Error('分段读取本地音频总长发生变化');
+      if (!Number.isFinite(parsedTotal) || parsedTotal <= 0) throw new Error(tl('分段读取本地音频总长无效'));
+      if (parsedTotal > MAX_LOCAL_ASR_AUDIO_BYTES) throw new Error(tl('本地音频超过 300 MB，无法离线转写'));
+      if (total !== undefined && parsedTotal !== total) throw new Error(tl('分段读取本地音频总长发生变化'));
       total = parsedTotal;
     }
     const buf = new Uint8Array(await part.arrayBuffer());
     const expectedSpan = rangeEnd - rangeStart + 1;
     if (!buf.byteLength || buf.byteLength !== expectedSpan) {
-      throw new Error('分段读取本地音频长度异常');
+      throw new Error(tl('分段读取本地音频长度异常'));
     }
     chunks.push(buf);
     offset += buf.byteLength;
   }
   const len = chunks.reduce((s, c) => s + c.byteLength, 0);
   if (total !== undefined && len !== total) {
-    throw new Error('分段读取本地音频不完整');
+    throw new Error(tl('分段读取本地音频不完整'));
   }
   const out = new Uint8Array(len);
   let pos = 0;
@@ -369,7 +381,7 @@ export async function transcribeAudioUrlLocally(
   opts: { modelId?: LocalAsrModelId; signal?: AbortSignal; onStage?: (stage: LocalAsrStage) => void } = {},
 ): Promise<{ segments: TimedSegment[]; durationMs: number }> {
   const modelId = opts.modelId ?? cfg.model;
-  const checkAbort = () => { if (opts.signal?.aborted) throw new Error('已取消转写'); };
+  const checkAbort = () => { if (opts.signal?.aborted) throw new Error(tl('已取消转写')); };
 
   checkAbort();
   if (!isLocalAsrDownloaded(modelId)) {
@@ -383,7 +395,7 @@ export async function transcribeAudioUrlLocally(
       await Promise.race([
         loadPromise,
         new Promise<never>((_, reject) => {
-          onAbort = () => reject(new Error('已取消转写'));
+          onAbort = () => reject(new Error(tl('已取消转写')));
           if (opts.signal!.aborted) onAbort();
           else opts.signal!.addEventListener('abort', onAbort, { once: true });
         }),

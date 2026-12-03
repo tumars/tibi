@@ -34,10 +34,22 @@ function ensureToken(dataDir: string): string {
   return t;
 }
 
+function probeSocket(path: string): Promise<boolean> {
+  return new Promise(resolve => {
+    const s = createConnection(path);
+    const done = (alive: boolean) => { clearTimeout(timer); s.removeAllListeners(); s.destroy(); resolve(alive); };
+    const timer = setTimeout(() => done(false), 300);
+    timer.unref?.();
+    s.once('connect', () => done(true));
+    s.once('error', () => done(false));
+  });
+}
+
 export function startMcpSocket(core: Core, dataDir: string): Server {
   const token = ensureToken(dataDir);
   const path = mcpSocketPath(dataDir);
-  if (process.platform !== 'win32' && existsSync(path)) { try { unlinkSync(path); } catch { /* 被占用 */ } }
+  let owned = false;
+  let closed = false;
   const server = createServer((sock: Socket) => {
     const rl = createInterface({ input: sock });
     rl.on('line', async line => {
@@ -55,8 +67,28 @@ export function startMcpSocket(core: Core, dataDir: string): Server {
     sock.on('error', () => undefined);
   });
   server.on('error', e => console.error('[tibi-core] MCP socket 启动失败', e));
-  server.on('close', () => { if (process.platform !== 'win32' && existsSync(path)) { try { unlinkSync(path); } catch { /* 忽略 */ } } });
-  server.listen(path, () => { if (process.platform !== 'win32') { try { chmodSync(path, 0o600); } catch { /* 忽略 */ } } });
+  server.on('close', () => {
+    closed = true;
+    if (owned && process.platform !== 'win32' && existsSync(path)) { try { unlinkSync(path); } catch { /* 忽略 */ } }
+  });
+  const startListen = () => {
+    if (closed) return;
+    server.listen(path, () => {
+      owned = true;
+      if (process.platform !== 'win32') { try { chmodSync(path, 0o600); } catch { /* 忽略 */ } }
+    });
+  };
+  if (process.platform !== 'win32' && existsSync(path)) {
+    // 探测是否已有活跃实例监听；仅清理僵尸 socket，避免劫持运行中的实例
+    void probeSocket(path).then(alive => {
+      if (closed) return;
+      if (alive) { console.error('[tibi-core] MCP socket 已被其他运行中的实例占用，跳过监听'); return; }
+      try { unlinkSync(path); } catch { /* 忽略 */ }
+      startListen();
+    });
+  } else {
+    startListen();
+  }
   return server;
 }
 
@@ -74,8 +106,9 @@ class SocketClient {
     if (this.sock && !this.sock.destroyed) return Promise.resolve(this.sock);
     if (this.connecting) return this.connecting;
     const p = new Promise<Socket>((resolve, reject) => {
-      const s = createConnection(this.path, () => { this.sock = s; resolve(s); });
-      s.on('error', err => { if (!this.sock) reject(err); });
+      let connected = false;
+      const s = createConnection(this.path, () => { connected = true; this.sock = s; resolve(s); });
+      s.on('error', err => { if (!connected) reject(err); });
       createInterface({ input: s }).on('line', l => { try { const m = JSON.parse(l); this.waiting.get(m.id)?.(m); this.waiting.delete(m.id); } catch { /* 坏行 */ } });
       s.on('close', () => {
         if (this.sock === s) this.sock = undefined;
@@ -89,7 +122,11 @@ class SocketClient {
   private sendOnce(sock: Socket, method: 'tools' | 'call', params?: unknown) {
     const id = ++this.seq;
     return new Promise<{ result?: unknown; error?: { code: string; message: string } }>(res => {
-      this.waiting.set(id, res);
+      const timer = setTimeout(() => {
+        if (this.waiting.delete(id)) res({ error: { code: 'offline', message: 'Tibi 响应超时' } });
+      }, 6 * 60_000);
+      timer.unref?.();
+      this.waiting.set(id, r => { clearTimeout(timer); res(r); });
       sock.write(JSON.stringify({ id, token: this.token, method, params }) + '\n');
     });
   }
@@ -114,32 +151,39 @@ export async function runMcpStdio(dataDir: string, version: string) {
   const readToken = () => (existsSync(tp) ? readFileSync(tp, 'utf8').trim() : '');
   const client = new SocketClient(mcpSocketPath(dataDir), readToken);
   let clientName = '外部工具';
-  const out = (o: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
+  const out = (o: object): void => { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n'); };
   const rl = createInterface({ input: process.stdin });
-  rl.on('close', () => { client.close(); process.exit(0); });
-  rl.on('line', async line => {
-    let msg: { id?: string | number; method?: string; params?: Record<string, unknown> };
-    try { msg = JSON.parse(line); } catch { return; }
-    if (msg.id === undefined) return;   // 通知（notifications/initialized 等）不回
-    try {
-      if (msg.method === 'initialize') {
-        clientName = String((msg.params?.clientInfo as { name?: string } | undefined)?.name ?? clientName);
-        return out({ id: msg.id, result: { protocolVersion: (msg.params?.protocolVersion as string) ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'tibi', version }, instructions: 'Tibi 是本地的 AI 英语阅读工具。先调 get_context 看用户正在读什么、学习快照；写操作会请用户在 Tibi 里确认。' } });
+  const inFlight = new Set<Promise<void>>();
+  rl.on('close', () => {
+    void Promise.allSettled([...inFlight]).finally(() => { client.close(); process.exit(0); });
+  });
+  rl.on('line', line => {
+    const task = (async () => {
+      let msg: { id?: string | number; method?: string; params?: Record<string, unknown> };
+      try { msg = JSON.parse(line); } catch { return; }
+      if (msg.id === undefined) return;   // 通知（notifications/initialized 等）不回
+      try {
+        if (msg.method === 'initialize') {
+          clientName = String((msg.params?.clientInfo as { name?: string } | undefined)?.name ?? clientName);
+          return out({ id: msg.id, result: { protocolVersion: (msg.params?.protocolVersion as string) ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'tibi', version }, instructions: 'Tibi 是本地的 AI 英语阅读工具。先调 get_context 看用户正在读什么、学习快照；写操作会请用户在 Tibi 里确认。' } });
+        }
+        if (msg.method === 'ping') return out({ id: msg.id, result: {} });
+        if (msg.method === 'tools/list') {
+          const r = await client.request('tools');
+          if (r.error) throw new Error(r.error.message);
+          return out({ id: msg.id, result: { tools: (r.result as { name: string; description: string; inputSchema: unknown }[]).map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) } });
+        }
+        if (msg.method === 'tools/call') {
+          const r = await client.request('call', { name: msg.params?.name, args: msg.params?.arguments ?? {}, client: clientName });
+          if (r.error) return out({ id: msg.id, result: { isError: true, content: [{ type: 'text', text: r.error.message }] } });
+          return out({ id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify(r.result ?? null, null, 2) }] } });
+        }
+        out({ id: msg.id, error: { code: -32601, message: `不支持 ${msg.method}` } });
+      } catch (e) {
+        out({ id: msg.id, error: { code: -32000, message: e instanceof Error ? e.message : String(e) } });
       }
-      if (msg.method === 'ping') return out({ id: msg.id, result: {} });
-      if (msg.method === 'tools/list') {
-        const r = await client.request('tools');
-        if (r.error) throw new Error(r.error.message);
-        return out({ id: msg.id, result: { tools: (r.result as { name: string; description: string; inputSchema: unknown }[]).map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) } });
-      }
-      if (msg.method === 'tools/call') {
-        const r = await client.request('call', { name: msg.params?.name, args: msg.params?.arguments ?? {}, client: clientName });
-        if (r.error) return out({ id: msg.id, result: { isError: true, content: [{ type: 'text', text: r.error.message }] } });
-        return out({ id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify(r.result ?? null, null, 2) }] } });
-      }
-      out({ id: msg.id, error: { code: -32601, message: `不支持 ${msg.method}` } });
-    } catch (e) {
-      out({ id: msg.id, error: { code: -32000, message: e instanceof Error ? e.message : String(e) } });
-    }
+    })();
+    inFlight.add(task);
+    void task.finally(() => inFlight.delete(task));
   });
 }

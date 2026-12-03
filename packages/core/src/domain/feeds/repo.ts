@@ -55,6 +55,14 @@ export function toView(r: FeedRow & { unread?: number }): FeedView {
 
 export const getFeed = (db: Database, id: string) => db.get<FeedRow>('SELECT * FROM feeds WHERE id = ? AND deleted_at IS NULL', [id]);
 export const getFeedByUrl = (db: Database, url: string) => db.get<FeedRow>('SELECT * FROM feeds WHERE url = ? AND deleted_at IS NULL', [url]);
+export async function getFeedView(db: Database, id: string): Promise<FeedView | undefined> {
+  const row = await db.get<FeedRow & { unread: number }>(
+    `SELECT f.*, (SELECT count(*) FROM feed_items i WHERE i.feed_id = f.id AND i.state = 'new' AND i.deleted_at IS NULL) AS unread
+     FROM feeds f WHERE f.id = ? AND f.deleted_at IS NULL`,
+    [id],
+  );
+  return row ? toView(row) : undefined;
+}
 
 export async function unreadCount(db: Database, kind: FeedKind = 'article'): Promise<number> {
   const r = await db.get<{ n: number }>(
@@ -64,32 +72,40 @@ export async function unreadCount(db: Database, kind: FeedKind = 'article'): Pro
   return Number(r?.n ?? 0);
 }
 
-/** 导入成功后回填：链接对得上的条目指向这篇文档；放进书架的记成 saved，直接读的（不进书架）记成已读 */
-export async function linkImported(db: Database, urls: (string | null | undefined)[], document_id: string): Promise<number> {
+/** 导入成功后回填：链接对得上的条目指向这篇文档；放进书架的记成 saved，直接读的（不进书架）默认记成已读；仅下载或收藏时可保留原未读状态 */
+export async function linkImported(db: Database, urls: (string | null | undefined)[], document_id: string, opts?: { markSeen?: boolean }): Promise<number> {
   const list = [...new Set(urls.filter((u): u is string => !!u))];
   if (!list.length) return 0;
   const doc = await db.get<{ shelved: number }>('SELECT shelved FROM documents WHERE id = ?', [document_id]);
   const shelved = Number(doc?.shelved ?? 1) === 1;
+  const markSeen = opts?.markSeen !== false;
   const t = now();
-  const state = shelved ? "'saved'" : "CASE WHEN state = 'new' THEN 'seen' ELSE state END";
+  const state = shelved ? "'saved'" : markSeen ? "CASE WHEN state = 'new' THEN 'seen' ELSE state END" : 'state';
+  const seenExpr = shelved || markSeen ? 'COALESCE(seen_at, ?)' : 'seen_at';
   const ph = list.map(() => '?').join(',');
+  const args = shelved || markSeen
+    ? [document_id, t, t, ...list, ...list, document_id]
+    : [document_id, t, ...list, ...list, document_id];
   const r = await db.run(
-    `UPDATE feed_items SET document_id = ?, state = ${state}, seen_at = COALESCE(seen_at, ?), updated_at = ?
-     WHERE (url IN (${ph}) OR audio_url IN (${ph})) AND (document_id IS NULL OR document_id != ? OR state != 'saved') AND deleted_at IS NULL`,
-    [document_id, t, t, ...list, ...list, document_id],
+    `UPDATE feed_items SET document_id = ?, state = ${state}, seen_at = ${seenExpr}, updated_at = ?
+     WHERE (url IN (${ph}) OR audio_url IN (${ph})) AND (document_id IS NULL OR document_id != ? OR ${shelved ? "state != 'saved'" : markSeen ? "state = 'new'" : '0'}) AND deleted_at IS NULL`,
+    args,
   );
   return r.changes;
 }
 
 /** 按 feed_item.id 回填导入后的文档关联 */
-export async function linkImportedItem(db: Database, item_id: string, document_id: string): Promise<number> {
+export async function linkImportedItem(db: Database, item_id: string, document_id: string, opts?: { markSeen?: boolean }): Promise<number> {
   const doc = await db.get<{ shelved: number }>('SELECT shelved FROM documents WHERE id = ?', [document_id]);
   const shelved = Number(doc?.shelved ?? 1) === 1;
+  const markSeen = opts?.markSeen !== false;
   const t = now();
-  const state = shelved ? "'saved'" : "CASE WHEN state = 'new' THEN 'seen' ELSE state END";
+  const state = shelved ? "'saved'" : markSeen ? "CASE WHEN state = 'new' THEN 'seen' ELSE state END" : 'state';
+  const seenExpr = shelved || markSeen ? 'COALESCE(seen_at, ?)' : 'seen_at';
+  const args = shelved || markSeen ? [document_id, t, t, item_id] : [document_id, t, item_id];
   const r = await db.run(
-    `UPDATE feed_items SET document_id = ?, state = ${state}, seen_at = COALESCE(seen_at, ?), updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-    [document_id, t, t, item_id],
+    `UPDATE feed_items SET document_id = ?, state = ${state}, seen_at = ${seenExpr}, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+    args,
   );
   return r.changes;
 }

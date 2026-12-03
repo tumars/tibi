@@ -82,6 +82,50 @@ describe('电台媒体缓存与 MP3 帧切分', () => {
     }
   });
 
+  it('mediaExists、removeMedia 与受保护路径（已收藏单集）在 LRU 与清空缓存时不被删除', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tibi-media-prot-'));
+    try {
+      const dbPath = join(dir, 'app.db');
+      const ops = createMediaOps(dbPath, '0.2.3-test');
+      const src1 = join(dir, 'fav.mp3');
+      const src2 = join(dir, 'norm1.mp3');
+      const src3 = join(dir, 'norm2.mp3');
+      await writeFile(src1, new Uint8Array(2000));
+      await writeFile(src2, new Uint8Array(2000));
+      await writeFile(src3, new Uint8Array(2000));
+
+      const fav = await ops.copyMedia!(src1, 'fav');
+      await new Promise(r => setTimeout(r, 20));
+      const n1 = await ops.copyMedia!(src2, 'norm1');
+      await new Promise(r => setTimeout(r, 20));
+      const n2 = await ops.copyMedia!(src3, 'norm2');
+
+      expect(await ops.mediaExists!(fav.path)).toBe(true);
+      expect(await ops.mediaExists!('media:podcasts/missing.mp3')).toBe(false);
+      expect(await ops.mediaExists!('/etc/passwd')).toBe(false);
+
+      // LRU 限 4500 字节：fav 最旧但受保护，应跳过 fav 并删掉 norm1
+      const pruned = await ops.pruneMediaCache!(4500, { protectedPaths: [fav.path] });
+      expect(pruned.removed_paths).toEqual([n1.path]);
+      expect(await ops.mediaExists!(fav.path)).toBe(true);
+      expect(await ops.mediaExists!(n1.path)).toBe(false);
+      expect(await ops.mediaExists!(n2.path)).toBe(true);
+
+      // 清空缓存传 protectedPaths：只删 norm2，保留 fav 并统计 kept_files/kept_bytes
+      const cleared = await ops.clearMediaCache!({ protectedPaths: [fav.path] });
+      expect(cleared.removed_paths).toEqual([n2.path]);
+      expect(cleared.kept_files).toBe(1);
+      expect(cleared.kept_bytes).toBe(2000);
+      expect(await ops.mediaExists!(fav.path)).toBe(true);
+
+      // 显式单文件删除 removeMedia 可删掉音频文件
+      expect(await ops.removeMedia!(fav.path)).toBe(true);
+      expect(await ops.mediaExists!(fav.path)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('按目标时长切分 MP3 帧并测量总时长', () => {
     const buf = makeMp3Frames(100, true); // ≈ 2612 ms
     expect(measureMp3DurationMs(buf)).toBeCloseTo(2612, -1);
@@ -200,6 +244,23 @@ describe('硅基流动 ASR（SenseVoiceSmall）标签清洗、句级时间插值
       expect(tr.segments.map(s => s.text)).toEqual(['First sentence here.', 'Second sentence follows.']);
       expect(tr.segments[0]!.start_ms).toBe(0);
       expect(tr.segments[1]!.end_ms).toBeGreaterThan(1500);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('transcribeAudio 传入已中止的 signal 时返回已取消错误而非访问空结果崩溃', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tibi-asr-abort-'));
+    try {
+      const dbPath = join(dir, 'app.db');
+      const ops = createMediaOps(dbPath, '0.2.0-test');
+      const mp3 = join(dir, 'sample.mp3');
+      await writeFile(mp3, makeMp3Frames(10, true));
+      const copied = await ops.copyMedia!(mp3, 'abort-ep');
+      const ctrl = new AbortController();
+      ctrl.abort();
+      const cfg = { protocol: 'siliconflow_asr', base_url: 'https://1.1.1.1/v1', model: 'FunAudioLLM/SenseVoiceSmall', api_key: 'sk-test' };
+      await expect(ops.transcribeAudio({ path: copied.path, mime: 'audio/mpeg' }, { config: cfg, signal: ctrl.signal })).rejects.toMatchObject({ code: 'busy' });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

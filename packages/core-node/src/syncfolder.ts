@@ -22,7 +22,7 @@ export function folderBackend(root: string, kind: 'folder' | 'icloud' = 'folder'
   };
   return {
     kind,
-    async read(p) { try { return new Uint8Array(await readFile(abs(p))); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw e; } },
+    async read(p) { try { const b = await readFile(abs(p)); return new Uint8Array(b.buffer, b.byteOffset, b.byteLength); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw e; } },
     async write(p, d) {
       const f = abs(p); await mkdir(dirname(f), { recursive: true });
       const tmp = `${f}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -33,7 +33,10 @@ export function folderBackend(root: string, kind: 'folder' | 'icloud' = 'folder'
         throw e;
       }
     },
-    async list(dir) { try { return (await readdir(abs(dir), { withFileTypes: true })).filter(e => e.isFile() && !e.name.includes('.tmp-')).map(e => e.name); } catch { return []; } },
+    async list(dir) {
+      try { return (await readdir(abs(dir), { withFileTypes: true })).filter(e => e.isFile() && !e.name.includes('.tmp-')).map(e => e.name); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return []; throw e; }
+    },
     async remove(p) { await rm(abs(p), { force: true }); },
   };
 }
@@ -51,7 +54,8 @@ export async function syncFolder(o: { kind: 'icloud' } | { kind: 'folder'; path:
     await mkdir(root, { recursive: true });
     return folderBackend(root, 'icloud');
   }
-  const root = join(o.path, o.path.endsWith('Tibi Sync') ? '' : 'Tibi Sync');
+  const clean = o.path.replace(/[\\/]+$/, '');
+  const root = clean.endsWith('Tibi Sync') ? clean : join(clean, 'Tibi Sync');
   await mkdir(root, { recursive: true });
   return folderBackend(root);
 }

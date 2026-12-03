@@ -310,7 +310,7 @@
   .composer, .dcomp, .dmenu, .slashmenu, .ctx-menu, .ob, .wg, .endc,
   .btn, .input, .ibtn, .chip, .tagc, .tibi-av, .gbadge,
   .ui-alert, .ui-tip-pop, .ui-badge, .pform, .fitem, .epitem, .ep-art,
-  .podres, .dx-in, .dx-none, .dx-tip, .tibi-empty, .rwords-empty, .pmodes button, .ropt {
+  .dx-in, .dx-none, .dx-tip, .tibi-empty, .rwords-empty, .pmodes button, .ropt {
     corner-shape: squircle;
   }
 }

@@ -1,6 +1,6 @@
 import { tl } from './i18n';
 import type { In, Out } from './kokoro.worker';
-export { withKokoroMirror } from './kokoroMirror';
+export { withKokoroMirror } from './modelMirror';
 /**
  * 朗读（00 §3.4，M4）：系统语音（默认，离线可用）/ Kokoro 本地模型（可下载，约 92 MB，第一次用时从魔搭下载，失败退回 Hugging Face，浏览器缓存）。
  * - say(text)：单词发音、句子朗读；返回播放结束的 Promise：读完是 true，被 stop() 或下一次 say() 打断是 false。
@@ -16,11 +16,15 @@ let engine: Engine = 'system';
 let voiceId = '';
 let aiVoice = 'af_heart';
 let rate = 1;
+let preloadTimer: ReturnType<typeof setTimeout> | undefined;
 /** engine 是默认引擎（自动播放、快捷键、全文朗读起始）；voice 是系统音色，aiVoice 是 Kokoro 音色 */
 export function configure(o: { engine?: Engine; voice?: string; aiVoice?: string; rate?: number }) {
   if (o.engine) engine = o.engine; if (o.voice !== undefined) voiceId = o.voice; if (o.aiVoice) aiVoice = o.aiVoice; if (o.rate) rate = o.rate;
   // 默认用 AI 朗读：启动后先在 Worker 里把模型加载好（几秒），第一次点朗读不用干等
-  if (engine === 'kokoro' && kokoroDownloaded()) setTimeout(() => { loadKokoro().catch(() => undefined); }, 3000);
+  if (preloadTimer) { clearTimeout(preloadTimer); preloadTimer = undefined; }
+  if (engine === 'kokoro' && !loaded && kokoroDownloaded()) {
+    preloadTimer = setTimeout(() => { preloadTimer = undefined; loadKokoro().catch(() => undefined); }, 3000);
+  }
 }
 export const current = () => ({ engine, voice: voiceId, aiVoice, rate });
 
@@ -147,7 +151,13 @@ function synth(text: string, r: number): Job {
   let j = jobs.get(key);
   if (j && !j.error) { jobs.delete(key); jobs.set(key, j); return j; }
   j = new Job(); jobs.set(key, j); jobsById.set(j.id, j);
-  if (jobs.size > 300) { const [k, old] = jobs.entries().next().value!; if (old.done) jobs.delete(k); }
+  while (jobs.size > 300) {
+    let evicted = false;
+    for (const [k, old] of jobs) {
+      if (old.done && old !== j) { jobs.delete(k); evicted = true; break; }
+    }
+    if (!evicted) break;
+  }
   getWorker().postMessage({ type: 'gen', id: j.id, text, voice, speed: r } satisfies In);
   loadKokoro().catch(() => undefined);
   return j;

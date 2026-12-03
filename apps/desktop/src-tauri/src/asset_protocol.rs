@@ -14,13 +14,10 @@ use tauri::http::{header, Method, Request, Response, StatusCode};
 use tauri::path::SafePathBuf;
 use tauri::{AppHandle, Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
-/// 单次单段 Range 响应最大 1 MiB：兼顾大音频 seek 响应速度与内存占用
-const MAX_RANGE_LEN: u64 = 1024 * 1024;
-/// 单次多段 Range 请求允许的最大段数，防止 DoS 放大
-const MAX_RANGES: usize = 32;
+/// 单次 Range 响应最大 4 MiB：兼顾大音频 seek / 本地 ASR 整文件拉取与内存占用
+const MAX_RANGE_LEN: u64 = 4 * 1024 * 1024;
 /// 非 Range 整文件读取上限（64 MiB）；大音频一律走 Range 请求
 const MAX_FULL_FILE_LEN: u64 = 64 * 1024 * 1024;
-const MULTIPART_BOUNDARY: &str = "tibi_asset_byteranges_boundary_7f9a3c";
 
 pub fn handle<R: Runtime>(
     ctx: UriSchemeContext<'_, R>,
@@ -190,94 +187,35 @@ fn serve_file(
     let mime = detect_mime(path, &mut file, len);
 
     if let Some(range_raw) = range_header {
-        let Some(ranges) = parse_byte_ranges(range_raw, len) else {
+        let Some((start, raw_end)) = parse_single_byte_range(range_raw, len) else {
             return range_not_satisfiable(len, origin);
         };
 
-        if ranges.len() == 1 {
-            let (start, mut end) = ranges[0];
-            end = start + (end - start).min(MAX_RANGE_LEN - 1);
-            let nbytes = end - start + 1;
+        let end = start + (raw_end - start).min(MAX_RANGE_LEN - 1);
+        let nbytes = end - start + 1;
 
-            let (body, actual_end, actual_len) = if method == Method::HEAD {
-                (Vec::new(), end, nbytes)
-            } else {
-                match read_range(&mut file, start, nbytes) {
-                    Ok(buf) => {
-                        if buf.is_empty() {
-                            return range_not_satisfiable(len, origin);
-                        }
-                        let got = buf.len() as u64;
-                        (buf, start + got - 1, got)
-                    }
-                    Err(e) => {
-                        log::error!("asset 协议读取分片失败 \"{}\": {e}", path.display());
-                        return empty_response(StatusCode::INTERNAL_SERVER_ERROR, origin, |b| b);
-                    }
-                }
-            };
-
-            return build_response(
-                Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
-                    .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range, Content-Length, Accept-Ranges")
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .header(header::CONTENT_TYPE, mime)
-                    .header(header::CONTENT_RANGE, format!("bytes {start}-{actual_end}/{len}"))
-                    .header(header::CONTENT_LENGTH, actual_len),
-                body,
-                origin,
-            );
-        }
-
-        // 多段 Range（multipart/byteranges）
-        let mut body = Vec::new();
-        let mut head_total: u64 = 0;
-        for (start, mut end) in ranges {
-            end = start + (end - start).min(MAX_RANGE_LEN - 1);
-            let nbytes = end - start + 1;
-            if method == Method::HEAD {
-                let hdr = format!(
-                    "\r\n--{MULTIPART_BOUNDARY}\r\nContent-Type: {mime}\r\nContent-Range: bytes {start}-{end}/{len}\r\n\r\n"
-                );
-                head_total += hdr.len() as u64 + nbytes;
-            } else {
-                let chunk = match read_range(&mut file, start, nbytes) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        log::error!("asset 协议读取多段分片失败 \"{}\": {e}", path.display());
-                        return empty_response(StatusCode::INTERNAL_SERVER_ERROR, origin, |b| b);
-                    }
-                };
-                if chunk.is_empty() {
-                    return range_not_satisfiable(len, origin);
-                }
-                let actual_end = start + chunk.len() as u64 - 1;
-                body.extend_from_slice(
-                    format!(
-                        "\r\n--{MULTIPART_BOUNDARY}\r\nContent-Type: {mime}\r\nContent-Range: bytes {start}-{actual_end}/{len}\r\n\r\n"
-                    )
-                    .as_bytes(),
-                );
-                body.extend_from_slice(&chunk);
-            }
-        }
-        let closing = format!("\r\n--{MULTIPART_BOUNDARY}--\r\n");
-        let total = if method == Method::HEAD {
-            head_total + closing.len() as u64
+        let (body, actual_end, actual_len) = if method == Method::HEAD {
+            (Vec::new(), end, nbytes)
         } else {
-            body.extend_from_slice(closing.as_bytes());
-            body.len() as u64
+            match read_range(&mut file, start, nbytes) {
+                Ok(buf) => {
+                    if buf.is_empty() {
+                        return range_not_satisfiable(len, origin);
+                    }
+                    let got = buf.len() as u64;
+                    (buf, start + got - 1, got)
+                }
+                Err(e) => {
+                    log::error!("asset 协议读取分片失败 \"{}\": {e}", path.display());
+                    return empty_response(StatusCode::INTERNAL_SERVER_ERROR, origin, |b| b);
+                }
+            }
         };
+
         return build_response(
-            Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
-                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range, Content-Length, Accept-Ranges")
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_TYPE, format!("multipart/byteranges; boundary={MULTIPART_BOUNDARY}"))
-                .header(header::CONTENT_LENGTH, total),
+            media_response_builder(StatusCode::PARTIAL_CONTENT, origin, mime)
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{actual_end}/{len}"))
+                .header(header::CONTENT_LENGTH, actual_len),
             body,
             origin,
         );
@@ -285,12 +223,7 @@ fn serve_file(
 
     if method == Method::HEAD {
         return build_response(
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
-                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range, Content-Length, Accept-Ranges")
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_TYPE, mime)
+            media_response_builder(StatusCode::OK, origin, mime)
                 .header(header::CONTENT_LENGTH, len),
             Vec::new(),
             origin,
@@ -314,17 +247,22 @@ fn serve_file(
         });
     }
 
+    let content_len = body.len();
     build_response(
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
-            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range, Content-Length, Accept-Ranges")
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::CONTENT_LENGTH, body.len()),
+        media_response_builder(StatusCode::OK, origin, mime)
+            .header(header::CONTENT_LENGTH, content_len),
         body,
         origin,
     )
+}
+
+fn media_response_builder(status: StatusCode, origin: &str, mime: &str) -> tauri::http::response::Builder {
+    Response::builder()
+        .status(status)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range, Content-Length, Accept-Ranges")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_TYPE, mime)
 }
 
 fn read_range(file: &mut File, start: u64, nbytes: u64) -> std::io::Result<Vec<u8>> {
@@ -400,63 +338,46 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// 按 RFC 9110 解析 `Range: bytes=...` 请求头，返回非空的 `(start, end)` 闭区间列表。
-fn parse_byte_ranges(header_val: &str, file_len: u64) -> Option<Vec<(u64, u64)>> {
+/// 按 RFC 9110 解析单段 `Range: bytes=...` 请求头，返回 `(start, end)` 闭区间（拒绝多段 Range）。
+fn parse_single_byte_range(header_val: &str, file_len: u64) -> Option<(u64, u64)> {
     if file_len == 0 {
         return None;
     }
     let trimmed = header_val.trim();
-    let spec = trimmed
-        .strip_prefix("bytes=")
-        .or_else(|| {
-            if trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes=")) {
-                trimmed.get(6..)
-            } else {
-                None
-            }
-        })?;
+    let spec = if trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes=")) {
+        trimmed.get(6..)?
+    } else {
+        return None;
+    };
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.trim().split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
 
-    let mut ranges = Vec::new();
-    for part in spec.split(',') {
-        if ranges.len() >= MAX_RANGES {
+    if start_s.is_empty() {
+        // 后缀区间：bytes=-500
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
             return None;
         }
-        let part = part.trim();
-        let (start_s, end_s) = part.split_once('-')?;
-        let start_s = start_s.trim();
-        let end_s = end_s.trim();
-
-        let (start, end) = if start_s.is_empty() {
-            // 后缀区间：bytes=-500
-            let suffix: u64 = end_s.parse().ok()?;
-            if suffix == 0 {
-                return None;
-            }
-            let start = file_len.saturating_sub(suffix);
-            (start, file_len - 1)
-        } else {
-            let start: u64 = start_s.parse().ok()?;
-            if start >= file_len {
-                return None;
-            }
-            let end = if end_s.is_empty() {
-                file_len - 1
-            } else {
-                let parsed: u64 = end_s.parse().ok()?;
-                if parsed < start {
-                    return None;
-                }
-                parsed.min(file_len - 1)
-            };
-            (start, end)
-        };
-        ranges.push((start, end));
-    }
-
-    if ranges.is_empty() {
-        None
+        Some((file_len.saturating_sub(suffix), file_len - 1))
     } else {
-        Some(ranges)
+        let start: u64 = start_s.parse().ok()?;
+        if start >= file_len {
+            return None;
+        }
+        let end = if end_s.is_empty() {
+            file_len - 1
+        } else {
+            let parsed: u64 = end_s.parse().ok()?;
+            if parsed < start {
+                return None;
+            }
+            parsed.min(file_len - 1)
+        };
+        Some((start, end))
     }
 }
 
@@ -512,7 +433,7 @@ fn sniff_magic_mime(head: &[u8]) -> &'static str {
     } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
         "audio/wav"
     } else if head.starts_with(b"ID3")
-        || (head.len() >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0)
+        || (head.len() >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0 && (head[1] & 0x06) != 0)
     {
         "audio/mpeg"
     } else if head.starts_with(b"OggS") {
@@ -543,18 +464,18 @@ mod tests {
 
     #[test]
     fn parses_valid_and_invalid_byte_ranges() {
-        assert_eq!(parse_byte_ranges("bytes=0-1", 100), Some(vec![(0, 1)]));
-        assert_eq!(parse_byte_ranges("bytes=10-", 100), Some(vec![(10, 99)]));
-        assert_eq!(parse_byte_ranges("bytes=-25", 100), Some(vec![(75, 99)]));
-        assert_eq!(parse_byte_ranges("bytes=-200", 100), Some(vec![(0, 99)]));
-        assert_eq!(parse_byte_ranges("bytes=50-999", 100), Some(vec![(50, 99)]));
-        assert_eq!(parse_byte_ranges("bytes=0-9, 20-29", 100), Some(vec![(0, 9), (20, 29)]));
+        assert_eq!(parse_single_byte_range("bytes=0-1", 100), Some((0, 1)));
+        assert_eq!(parse_single_byte_range("bytes=10-", 100), Some((10, 99)));
+        assert_eq!(parse_single_byte_range("bytes=-25", 100), Some((75, 99)));
+        assert_eq!(parse_single_byte_range("bytes=-200", 100), Some((0, 99)));
+        assert_eq!(parse_single_byte_range("bytes=50-999", 100), Some((50, 99)));
 
-        assert_eq!(parse_byte_ranges("bytes=100-105", 100), None);
-        assert_eq!(parse_byte_ranges("bytes=50-40", 100), None);
-        assert_eq!(parse_byte_ranges("bytes=-0", 100), None);
-        assert_eq!(parse_byte_ranges("bytes=0-0", 0), None);
-        assert_eq!(parse_byte_ranges("items=0-10", 100), None);
+        assert_eq!(parse_single_byte_range("bytes=0-9, 20-29", 100), None);
+        assert_eq!(parse_single_byte_range("bytes=100-105", 100), None);
+        assert_eq!(parse_single_byte_range("bytes=50-40", 100), None);
+        assert_eq!(parse_single_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_single_byte_range("bytes=0-0", 0), None);
+        assert_eq!(parse_single_byte_range("items=0-10", 100), None);
     }
 
     #[test]
@@ -597,32 +518,19 @@ mod tests {
         );
         assert_eq!(r1.body(), &payload[..MAX_RANGE_LEN as usize]);
 
-        // 4) 越界 Range 返回 416
+        // 4) 越界 Range 与不支持的多段 Range 均返回 416
         let r416 = serve_request(&Method::GET, encoded.as_bytes(), Some("bytes=99999999-"), "tauri://localhost", |_| true);
         assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(
             r416.headers().get(header::CONTENT_RANGE).unwrap(),
             &format!("bytes */{}", payload.len())
         );
-
-        // 5) 多段 Range 返回 multipart/byteranges，且 HEAD 返回准确非零 Content-Length
         let multi = serve_request(&Method::GET, encoded.as_bytes(), Some("bytes=0-3, 10-13"), "tauri://localhost", |_| true);
-        assert_eq!(multi.status(), StatusCode::PARTIAL_CONTENT);
-        assert!(multi.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("multipart/byteranges; boundary="));
-        assert!(multi.body().ends_with(format!("\r\n--{MULTIPART_BOUNDARY}--\r\n").as_bytes()));
+        assert_eq!(multi.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
-        let multi_head = serve_request(&Method::HEAD, encoded.as_bytes(), Some("bytes=0-3, 10-13"), "tauri://localhost", |_| true);
-        assert_eq!(multi_head.status(), StatusCode::PARTIAL_CONTENT);
-        assert!(multi_head.body().is_empty());
-        assert_eq!(
-            multi_head.headers().get(header::CONTENT_LENGTH).unwrap(),
-            &multi.body().len().to_string()
-        );
-
-        // 6) 超出段数上限（> MAX_RANGES）返回 416
-        let too_many = (0..=MAX_RANGES).map(|i| format!("{i}-{i}")).collect::<Vec<_>>().join(",");
-        let r_many = serve_request(&Method::GET, encoded.as_bytes(), Some(&format!("bytes={too_many}")), "tauri://localhost", |_| true);
-        assert_eq!(r_many.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        // 5) sniff_magic_mime 拒绝无效 MPEG layer=00（0xFF 0xE0），识别有效 MP3 帧头（0xFF 0xFB）
+        assert_eq!(sniff_magic_mime(&[0xff, 0xe0, 0x00, 0x00]), "application/octet-stream");
+        assert_eq!(sniff_magic_mime(&[0xff, 0xfb, 0x90, 0x00]), "audio/mpeg");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

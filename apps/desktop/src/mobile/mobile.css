@@ -238,7 +238,7 @@ button.card { transition: transform .15s; } button.card:active { transform: scal
 .menu a:first-child { border-radius: 22px 22px 0 0; } .menu a:last-child { border-radius: 0 0 22px 22px; } .menu a:active { background: var(--hover); }
 .menu .ti { width: 30px; height: 30px; border-radius: 8px; background: var(--c); display: grid; place-items: center; flex: none; } .menu .ti svg { width: 18px; height: 18px; color: #fff; stroke-width: 2; }
 .menu a .r { margin-left: auto; font-size: 16px; display: flex; align-items: center; gap: 4px; } .menu a .r em { font-style: normal; color: var(--ink-3); }
-.sheet .ysync { background: var(--sunken); } .ysync a { gap: 10px; } .ysync a + a::before { left: 16px; } .ysync a #yState { flex: 1; } .ysync #ySyncNow .r em { color: var(--accent); }
+.sheet .ysync { background: var(--sunken); } .ysync a { gap: 10px; } .ysync a + a::before { left: 16px; }
 .toast { position: absolute; left: 50%; bottom: calc(96px + var(--sab)); transform: translateX(-50%); z-index: 40; background: var(--ink); color: var(--surface); padding: 10px 16px; border-radius: 22px; font-size: 13.5px; white-space: nowrap; display: flex; gap: 12px; align-items: center; }
 .toast button { color: var(--accent); font-weight: 600; filter: brightness(1.4); }
 @media (prefers-reduced-motion: reduce) { .sheet, .tabs, .rdtop, .rdbar, .btn { transition: none; } .btn.pri:active, .dock.has .send:active { transform: none; } }

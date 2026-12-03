@@ -108,15 +108,33 @@ describe('导入文本', () => {
     expect((await core.call<{ total: number }>('documents.list', {})).total).toBe(2);
   });
 
-  it('save_document 返回的 undo 凭证可正确撤销并软删文章，且不可重复撤销', async () => {
+  it('save_document 返回的 undo 凭证可正确撤销并软删文章，且不可重复撤销；保留 source_type、author 与块格式且不写重复审计', async () => {
     const saved = await documentsCapabilities.save_document!.run({
-      kind: 'article', genre: 'tech', title: 'Saved via Cap', source: 'chat', lang: 'en',
-      sections: [{ title: 'Body', paragraphs: [{ text: 'Ownership makes the compiler happy.', block_type: 'paragraph' }] }],
+      kind: 'article', genre: 'tech', title: 'Saved via Cap', author: 'Tibi Coach', source: 'tibi_generated', lang: 'en',
+      sections: [{ title: 'Body', paragraphs: [
+        { text: 'Ownership makes the compiler happy.', block_type: 'paragraph' },
+        { text: 'Remember borrowing rules carefully.', block_type: 'list_item' },
+        { text: 'Safety without garbage collection.', block_type: 'quote' },
+      ] }],
     }, ctx) as { document_id: string; undo: { undo_id: string } };
+    const doc = await core.call<DocumentSummary>('documents.get', { id: saved.document_id });
+    expect(doc.source_type).toBe('tibi_generated');
+    expect(doc.author).toBe('Tibi Coach');
+    const audits = await ctx.db.all<{ id: string }>("SELECT id FROM skill_audit WHERE tool = 'save_document'");
+    expect(audits).toHaveLength(1);
     expect((await core.call<{ total: number }>('documents.list', {})).total).toBe(1);
     await core.call('system.undo', { undo_id: saved.undo.undo_id });
     expect((await core.call<{ total: number }>('documents.list', {})).total).toBe(0);
     await expect(core.call('system.undo', { undo_id: saved.undo.undo_id })).rejects.toThrow(/已经撤销/);
+  });
+
+  it('documents.reanalyze({ ai: true }) 能把已分析（done）文章的 ai_status 置回 deferred', async () => {
+    const { document_id } = await importText();
+    await ctx.db.run("UPDATE documents SET ai_status = 'done' WHERE id = ?", [document_id]);
+    await core.call('documents.reanalyze', { id: document_id, ai: true });
+    await settle();
+    const row = await ctx.db.get<{ ai_status: string }>('SELECT ai_status FROM documents WHERE id = ?', [document_id]);
+    expect(row?.ai_status).toBe('deferred');
   });
 
   it('网址导入走平台抓取并标记不可信', async () => {

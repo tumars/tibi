@@ -23,7 +23,7 @@ export function startImport(ctx: Ctx, input: ImportInput, title: string): { impo
   const id = uuidv7();
   const origin = input.origin ?? 'user';
   ctx.events.emit('import.progress', { import_id: id, title, label: '排队', origin });
-  const run = { id, progress: (label: string) => ctx.events.emit('import.progress', { import_id: id, title, label, origin }) };
+  const run = { id, signal: ctx.signal, progress: (label: string) => ctx.events.emit('import.progress', { import_id: id, title, label, origin }) };
   const done = runImport(run, ctx, input).then(
     (r): ImportOutcome => ({ ok: true, ...r }),
     (e): ImportOutcome => ({ ok: false, error: e instanceof Error ? e.message : String(e) }),

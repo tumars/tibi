@@ -151,7 +151,7 @@ export const memoryCapabilities: CapabilityMap = {
   }),
   remember: capability({
     name: 'remember', description: '记住关于用户的一件事', perm: 'write', undoable: true, autoApprove: true,
-    params: Type.Object({ type: typeSchema, content: Type.String({ minLength: 1 }), subject: Type.Optional(Type.String()), confidence: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })), source_ref: Type.Optional(Type.String()), supersedes: Type.Optional(Type.String()) }),
+    params: Type.Object({ type: typeSchema, content: Type.String({ minLength: 1, maxLength: 2000 }), subject: Type.Optional(Type.String()), confidence: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })), source_ref: Type.Optional(Type.String()), supersedes: Type.Optional(Type.String()) }),
     async run(p, ctx) {
       // 在对话里记的：来源是那段对话（删对话时一起清掉）
       const conv = !p.source_ref && ctx.caller.turn_id ? (await ctx.db.get<{ conversation_id: string }>('SELECT conversation_id FROM messages WHERE id = ?', [ctx.caller.turn_id]))?.conversation_id : undefined;
@@ -185,7 +185,13 @@ function summarizeEvent(type: string, p: Record<string, unknown>): string {
       }
       return `复习了 ${count} 张，首次正确率 ${acc}`;
     }
-    case 'quiz_done': return `做了一组练习`;
+    case 'quiz_done': {
+      const total = typeof p['total'] === 'number' ? p['total'] : undefined;
+      const correct = typeof p['correct'] === 'number' ? p['correct'] : undefined;
+      const wrong = Array.isArray(p['wrong']) ? p['wrong'].filter((x): x is string => typeof x === 'string') : [];
+      if (total === undefined) return '做了一组练习';
+      return `做了一组练习（${correct ?? 0}/${total} 题正确${wrong.length ? `，错词：${wrong.join('、')}` : ''}）`;
+    }
     default: return type;
   }
 }

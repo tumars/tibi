@@ -19,6 +19,7 @@ export function SkillItems() {
   const nav = useNavigate();
   const [skills, setSkills] = useState<Skill[]>([]);
   const [open, setOpen] = useState<string>();
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const load = useCallback(() => { rpc.call('skills.list', {}).then(l => setSkills([...l].sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id))), () => undefined); }, []);
   useEffect(() => { load(); return rpc.on('data.changed', d => { if (d.table === 'skills') load(); }); }, [load]);
   const patch = async (id: string, p: Parameters<typeof rpc.call<'skills.update'>>[1]['patch']) => {
@@ -38,13 +39,24 @@ export function SkillItems() {
         <div className="skf"><span>{tl('写入数据前')}</span><div className="seg"><button className={s.write_permission === 'inherit' ? 'on' : ''} onClick={() => void patch(s.id, { write_permission: 'inherit' })}>{tl('按权限模式')}</button><button className={s.write_permission === 'ask' ? 'on' : ''} onClick={() => void patch(s.id, { write_permission: 'ask' })}>{tl('每次都问')}</button></div></div>
         {s.id !== 'tibi' && <div className="skf"><span>{tl('启用')}</span><Switch label={tl('启用')} checked={s.enabled} onChange={v => void patch(s.id, { enabled: v })} /></div>}
         <label className="skf col"><span className="item-head">{tl('附加指令')}<InfoTip content={tl('将追加至该任务的系统说明末尾。')} /></span>
-          <textarea className="input" rows={2} defaultValue={s.extra_instructions ?? ''} placeholder={s.id === 'tutor' ? tl('例如：讲语法时少用术语，多举例') : tl('例如：回答尽量简短')} onBlur={e => { if ((e.target.value || '') !== (s.extra_instructions ?? '')) void patch(s.id, { extra_instructions: e.target.value }); }} /></label>
+          <textarea
+            className="input"
+            rows={2}
+            value={drafts[s.id] ?? s.extra_instructions ?? ''}
+            onChange={e => setDrafts(d => ({ ...d, [s.id]: e.target.value }))}
+            placeholder={s.id === 'tutor' ? tl('例如：讲语法时少用术语，多举例') : tl('例如：回答尽量简短')}
+            onBlur={e => {
+              const v = e.target.value;
+              setDrafts(d => { const n = { ...d }; delete n[s.id]; return n; });
+              if (v !== (s.extra_instructions ?? '')) void patch(s.id, { extra_instructions: v });
+            }}
+          /></label>
         {s.id === 'scout' && <WebSearchItem />}
         {s.id === 'scout' && <FeedItems />}
         <div className="skacts">
           {s.id === 'archivist' && <button className="btn sm pri" onClick={async () => { try { const r = await rpc.call('skills.runNow', { id: 'archivist', input: tl('整理最近的学习事件和对话，更新记忆') }); toast(tl('Tibi 正在整理记忆'), { action: { label: tl('看进度'), run: () => nav(`/chat/${r.conversation_id}`) } }); } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); } }}>{tl('立即整理记忆')}</button>}
           {s.id === 'insight' && <button className="btn sm" onClick={() => nav('/stats')}>{tl('查看统计洞察')}</button>}
-          <button className="btn sm" onClick={async () => { try { await rpc.call('skills.reset', { id: s.id }); load(); toast(tl('已恢复默认')); } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); } }}>{tl('恢复默认')}</button>
+          <button className="btn sm" onClick={async () => { try { await rpc.call('skills.reset', { id: s.id }); setDrafts(d => { const n = { ...d }; delete n[s.id]; return n; }); load(); toast(tl('已恢复默认')); } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); } }}>{tl('恢复默认')}</button>
         </div>
       </div>}
     </div>)}

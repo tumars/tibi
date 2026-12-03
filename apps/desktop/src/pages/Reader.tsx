@@ -1,5 +1,5 @@
 import type { Document, SectionContent, Sentence, Status } from '@tibi/core';
-import { ArrowUp, BookmarkPlus, BookOpenCheck, Captions, CircleCheck, Cpu, Eye, Headphones, Info, Languages, LoaderCircle, Mic, Type, Volume2, X } from 'lucide-react';
+import { ArrowUp, BookmarkPlus, BookOpenCheck, Captions, CircleCheck, Cpu, Eye, Headphones, Info, Languages, LoaderCircle, Mic, Star, Type, Volume2, X } from 'lucide-react';
 import { NavDictIcon, NavWordsIcon, SummaryOverviewIcon, TibiAvatar } from '../components/TibiIcons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
@@ -78,6 +78,7 @@ export function Reader() {
   const preferLocalAsr = !hasCloudAsr || (localAsr.enabled && localAsr.preferred !== 'cloud');
   const blindMode = useAudio(s => s.blindMode);
   const revealedIds = useAudio(s => s.revealedIds);
+  const audioLocalBroken = useAudio(s => s.docId === id && s.localBroken);
   const sepia = useSepiaPaper(); const setSepia = useUi(s => s.setSepia);
   const scrollRef = useRef<HTMLDivElement>(null);
   const restored = useRef(false);
@@ -159,7 +160,7 @@ export function Reader() {
   useEffect(() => {
     const flush = () => saveProgress.flush();
     addEventListener('pagehide', flush);
-    return () => { removeEventListener('pagehide', flush); flush(); };
+    return () => { removeEventListener('pagehide', flush); flush(); saveProgress.cancel(); };
   }, [sectionId, saveProgress]);
   const onScroll = useCallback(() => {
     const el = scrollRef.current; if (!el || !content) return;
@@ -181,7 +182,12 @@ export function Reader() {
     readerMenu.current?.sentence(sentence, element);
   }, []);
   const onSeekSentence = useCallback((s: Sentence) => {
-    useAudio.getState().playSentence(s.id, true);
+    const st = useAudio.getState();
+    if (!st.downloaded) {
+      toast(tl('请先下载音频后再播放'));
+      return;
+    }
+    st.playSentence(s.id, true);
   }, []);
   const onRevealSentence = useCallback((sid: string) => {
     useAudio.getState().revealSentence(sid);
@@ -249,6 +255,20 @@ export function Reader() {
     } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); }
   };
 
+  // 收藏 / 取消收藏电台单集：收藏后长期保存且本机音频不受自动缓存清理
+  const toggleFavorite = async () => {
+    if (!doc) return;
+    const next = !doc.is_favorite;
+    try {
+      const r = await rpc.call('documents.update', { id: doc.id, patch: { is_favorite: next } });
+      setDoc(d => (d ? { ...d, is_favorite: next } : d));
+      toast(
+        next ? tl('已收藏节目，本地音频将长期保留') : tl('已取消收藏'),
+        r.undo ? { action: { label: tl('撤销'), run: () => void rpc.call('system.undo', { undo_id: r.undo!.undo_id }).then(() => setDoc(d => (d ? { ...d, is_favorite: !next } : d)), e => toast(errorInfo(e).message, { kind: 'err' })) } } : undefined,
+      );
+    } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); }
+  };
+
   const runCloudTranscribe = async (transcriptPath?: string) => {
     if (!doc || transcribing) return;
     if (!transcriptPath && !hasCloudAsr) {
@@ -270,10 +290,10 @@ export function Reader() {
     setTranscribing(true);
     setLocalStage({ phase: 'preparing' });
     try {
-      // 先由 Core 确保单集音频缓存在本机（经 SSRF 校验并避开跨域限制）
+      // 先由 Core 确保单集音频已下载到本机（经 SSRF 校验并避开跨域限制）
       const ensured = await rpc.call('documents.ensureMedia', { id: doc.id });
       if (ctrl.signal.aborted) throw new Error(tl('已取消转写'));
-      const src = resolveMediaSrc(ensured.media_path ?? doc.episode?.media_path, ensured.media_url ?? doc.episode?.media_url);
+      const src = resolveMediaSrc(ensured.media_path ?? doc.episode?.media_path);
       if (!src) throw new Error(tl('缺少音频文件，无法转写'));
 
       const tr = await transcribeAudioUrlLocally(src, {
@@ -329,6 +349,7 @@ export function Reader() {
   if (!doc || !content) return <><Top crumbs={[{ label: tl('书架'), to: '/library' }, { label: doc?.title ?? '…' }]} /><div className="scroll"><p className="rd rdloading">{tl('正在打开…')}</p></div></>;
 
   const isEpisode = doc.kind === 'episode';
+  const audioReady = isEpisode && !!doc.episode?.media_path && !audioLocalBroken;
   const sec = doc.sections.find(s => s.id === content.id);
   const next = sec && doc.sections.find(s => s.idx === sec.idx + 1);
   const done = !!sec?.finished_at;
@@ -339,6 +360,17 @@ export function Reader() {
   return (
     <>
       <Top crumbs={[parentCrumb, { label: doc.title }]} right={<>
+        {isEpisode && (
+          <button
+            className={`pill${doc.is_favorite ? ' on fav' : ''}`}
+            title={doc.is_favorite ? tl('取消收藏') : tl('收藏节目：长期保存，本地音频不会随缓存自动清理')}
+            aria-pressed={doc.is_favorite}
+            onClick={() => void toggleFavorite()}
+          >
+            <Star size={15} fill={doc.is_favorite ? 'currentColor' : 'none'} />
+            {doc.is_favorite ? tl('已收藏') : tl('收藏')}
+          </button>
+        )}
         {doc.shelved === false && <button className="pill" title={isEpisode ? tl('从电台听读的单集不在书架里，想留着就加进去') : tl('从订阅里读的文章不在书架里，想留着就加进去')} onClick={() => void shelve()}><BookmarkPlus size={15} />{tl('加入书架')}</button>}
         {doc.sections.length > 1 && <select className="input chapsel" title={content.title} value={content.id} onChange={e => nav(`/read/${id}/${e.target.value}`)} aria-label={tl('章节')}>{doc.sections.map(s => <option key={s.id} value={s.id}>{s.idx + 1}. {s.title || tl('第 {v0} 章', { v0: s.idx + 1 })}</option>)}</select>}
         <button className={`pill${panel === 'summary' ? ' on' : ''}`} title={isEpisode ? tl('导听') : tl('总结')} onClick={() => setPanel(panel === 'summary' ? undefined : 'summary')}><SummaryOverviewIcon size={15} />{isEpisode ? tl('导听') : tl('总结')}</button>
@@ -432,6 +464,7 @@ export function Reader() {
           onWord={onWord}
           onSentenceMenu={onSentenceMenu}
           episode={isEpisode}
+          audioReady={audioReady}
           blindMode={isEpisode && blindMode}
           revealedIds={revealedIds}
           onSeekSentence={onSeekSentence}
@@ -468,7 +501,14 @@ export function Reader() {
           {showTop && <><span className="vsep" /><button title={tl('回到开头')} onClick={() => { scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' }); setShowTop(false); }}><ArrowUp />{tl('回到开头')}</button></>}
         </div>
       </div>
-      {isEpisode && <EpisodePlayer doc={doc} content={content} scrollerRef={scrollRef} />}
+      {isEpisode && (
+        <EpisodePlayer
+          doc={doc}
+          content={content}
+          scrollerRef={scrollRef}
+          onMediaReady={mediaPath => setDoc(d => (d && d.episode ? { ...d, episode: { ...d.episode, media_path: mediaPath } } : d))}
+        />
+      )}
       </div>
       {panel && <ResizeHandle className="rpanel-resize" side="left" width={panelWidth} onChange={setPanelWidth} onReset={() => setPanelWidth(PANEL_W)} onDragging={setResizing} />}
       {panel === 'tibi' && <TibiPanel key={doc.id} doc={doc} sectionId={content.id} pending={pending?.context?.document_id === doc.id ? pending : undefined} onClose={() => setPanel(undefined)} />}
@@ -478,7 +518,12 @@ export function Reader() {
         <SummaryPanel
           doc={doc}
           onClose={() => setPanel(undefined)}
-          onSeek={isEpisode ? (ms => { useAudio.getState().seek(ms); useAudio.getState().play(); }) : undefined}
+          onSeek={isEpisode ? (ms => {
+            const st = useAudio.getState();
+            if (!st.downloaded) { toast(tl('请先下载音频后再播放')); return; }
+            st.seek(ms);
+            st.play();
+          }) : undefined}
           onPhrase={text => {
             const el = [...(scrollRef.current?.querySelectorAll<HTMLElement>('[data-sid]') ?? [])].find(x => x.textContent?.toLowerCase().includes(text.toLowerCase()));
             if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1600); }
@@ -492,7 +537,7 @@ export function Reader() {
         onOpen={() => setCard(undefined)} onWord={target => setCard({ word: target.text, lemma: target.token.l, sentence: target.sentence, s: target.token.s, anchor: target.element.getBoundingClientRect(), right: scrollRef.current?.getBoundingClientRect().right })}
         onPhrase={(word, sentence) => setCard({ word, lemma: word.toLowerCase(), sentence, s: -1, anchor: window.getSelection()?.rangeCount ? window.getSelection()!.getRangeAt(0).getBoundingClientRect() : scrollRef.current!.getBoundingClientRect(), right: scrollRef.current?.getBoundingClientRect().right })}
         onMark={(text, status) => setOverrides(m => { const next = new Map(m); if (status === undefined) next.delete(text); else next.set(text, status); return next; })}
-        onAsk={ask} onRead={request => { if (isEpisode && request.sentenceId) { useAudio.getState().playSentence(request.sentenceId, true); } else { setReadRequest(request); setAloud(true); } }} onFind={() => setFind(true)} onTranslations={toggleTranslations} onMode={setMode} />
+        onAsk={ask} onRead={request => { if (isEpisode && request.sentenceId) { const st = useAudio.getState(); if (!st.downloaded) { toast(tl('请先下载音频后再播放')); return; } st.playSentence(request.sentenceId, true); } else { setReadRequest(request); setAloud(true); } }} onFind={() => setFind(true)} onTranslations={toggleTranslations} onMode={setMode} />
       {card && <WordCard onAsk={(w, sid) => ask(tl('「{w}」在这句话里是什么意思？用法上要注意什么？', { w }), { sentence_id: sid, selection: w })} word={card.word} sentenceId={card.sentence.id} anchor={card.anchor} right={card.right} onClose={closeCard} onDict={w => { setDictWord(w); setPanel('dict'); closeCard(); }} onStatus={(text, st) => setOverrides(m => new Map(m).set(text, st))} />}
       <Modal open={legend} onOpenChange={setLegend} title={tl('标注说明')} actions={<button className="btn pri" onClick={() => setLegend(false)}>{tl('知道了')}</button>}>
         <div className="legend">

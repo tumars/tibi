@@ -25,3 +25,6 @@ export async function newCardsToday(db: Database, dayStart: number): Promise<num
 }
 
 export function startOfToday(t: number = now()): number { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); }
+
+/** 参与复习与难词统计的有效卡片条件（需绑定参数 [nowMs]）；JOIN cards c ON t.id = c.term_id 共用 */
+export const LIVE_CARD_SQL = 'c.deleted_at IS NULL AND c.suspended = 0 AND t.deleted_at IS NULL AND t.in_wordbook = 1 AND t.status <= 5 AND (t.paused_until IS NULL OR t.paused_until <= ?)';

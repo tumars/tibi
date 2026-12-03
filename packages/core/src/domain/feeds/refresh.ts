@@ -2,7 +2,7 @@ import { now } from '../../db/driver.js';
 import { uuidv7 } from '../../ids.js';
 import type { Ctx } from '../../rpc/define.js';
 import { TibiError, type FeedKind } from '../../types.js';
-import { checkUrlShape } from '../documents/methods.js';
+import { checkUrlShape } from '../../web/url.js';
 import { annotateSentences } from '../text/annotate.js';
 import { countWords } from '../text/segment.js';
 import { discoverInHtml, parseFeed, type ParsedFeed, type ParsedItem } from './parse.js';
@@ -111,50 +111,102 @@ async function refreshOne(ctx: Ctx, f: FeedRow): Promise<number | 'not_modified'
 async function saveItems(ctx: Ctx, feed_id: string, items: ParsedItem[], kind: FeedKind): Promise<number> {
   const t = now();
   const oldest = t - KEEP_DAYS * 86_400_000;
-  let added = 0;
-  for (const it of items.slice(0, PER_FETCH)) {
-    // 文章按 60 天截断；播客常按周/月更新，保留最近 50 集不按 60 天截空
-    if (kind === 'article' && it.published_at && it.published_at < oldest) continue;
+  // 文章按 60 天截断；播客常按周/月更新，保留最近 50 集不按 60 天截空
+  const slice = items.slice(0, PER_FETCH).filter(it => !(kind === 'article' && it.published_at && it.published_at < oldest));
+  if (!slice.length) return 0;
+
+  const guids = [...new Set(slice.map(it => it.guid))];
+  const existingRows = await ctx.db.all<{ id: string; guid: string }>(
+    `SELECT id, guid FROM feed_items WHERE feed_id = ? AND guid IN (${guids.map(() => '?').join(',')})`,
+    [feed_id, ...guids],
+  );
+  const existingByGuid = new Map(existingRows.map(r => [r.guid, r.id]));
+
+  // 在事务外完成 Markdown 转换、难度估算与已导入文档反查，减少持锁时间并消除 N+1 扫描
+  type Prepared = { it: ParsedItem; content_md?: string; word_count: number | null; existingId?: string; level?: string };
+  const prepared: Prepared[] = [];
+  const newUrls = new Set<string>();
+  const newAudioUrls = new Set<string>();
+  const seenNewGuids = new Set<string>();
+  for (const it of slice) {
     // 只收像全文的（≥ 150 词）：很多源的 content:encoded 只是一段引子，按它算时长会偏短
     const md = it.content_html && ctx.platform.htmlToMarkdown ? safeMd(ctx, it.content_html, it.url) : undefined;
-    const content_md = md && countWords(md) >= 150 ? md : undefined;
-    const existing = await ctx.db.get<{ id: string }>('SELECT id FROM feed_items WHERE feed_id = ? AND guid = ?', [feed_id, it.guid]);
-    if (existing) {
-      await ctx.db.run(
-        `UPDATE feed_items SET url = ?, title = ?, author = ?, published_at = COALESCE(?, published_at), excerpt = ?,
-           content_md = COALESCE(?, content_md), word_count = COALESCE(?, word_count), comments_url = ?,
-           audio_url = COALESCE(?, audio_url), audio_mime = COALESCE(?, audio_mime), audio_bytes = COALESCE(?, audio_bytes),
-           duration_ms = COALESCE(?, duration_ms), transcript_url = COALESCE(?, transcript_url), transcript_type = COALESCE(?, transcript_type),
-           chapters_url = COALESCE(?, chapters_url), artwork_url = COALESCE(?, artwork_url),
-           season = COALESCE(?, season), episode = COALESCE(?, episode), updated_at = ?
-         WHERE id = ? AND (url != ? OR title != ? OR excerpt != ? OR COALESCE(content_md, '') != COALESCE(?, content_md, '')
-           OR COALESCE(audio_url, '') != COALESCE(?, audio_url, '') OR COALESCE(transcript_url, '') != COALESCE(?, transcript_url, ''))`,
-        [it.url, it.title, it.author ?? null, it.published_at ?? null, it.excerpt,
-          content_md ?? null, content_md ? countWords(content_md) : null, it.comments_url ?? null,
-          it.audio_url ?? null, it.audio_mime ?? null, it.audio_bytes ?? null,
-          it.duration_ms ?? null, it.transcript_url ?? null, it.transcript_type ?? null,
-          it.chapters_url ?? null, it.artwork_url ?? null, it.season ?? null, it.episode ?? null, t,
-          existing.id, it.url, it.title, it.excerpt, content_md ?? null, it.audio_url ?? null, it.transcript_url ?? null]);
+    const wc = md ? countWords(md) : 0;
+    const content_md = md && wc >= 150 ? md : undefined;
+    const existingId = existingByGuid.get(it.guid);
+    if (existingId) {
+      prepared.push({ it, content_md, word_count: content_md ? wc : null, existingId });
       continue;
     }
+    if (seenNewGuids.has(it.guid)) continue;
+    seenNewGuids.add(it.guid);
     const level = await estimateLevel(ctx, it.excerpt.split(/\s+/).length >= 12 ? it.excerpt : content_md?.slice(0, 3000));
-    const doc = await ctx.db.get<{ id: string; shelved: number }>(
-      "SELECT id, shelved FROM documents WHERE ((source_type = 'url' AND source_uri = ?) OR (source_type = 'podcast' AND (source_uri = ? OR media_url = ?))) AND deleted_at IS NULL",
-      [it.url, it.url, it.audio_url ?? ''],
-    );
-    await ctx.db.run(
-      `INSERT INTO feed_items(id, feed_id, guid, url, title, author, published_at, excerpt, content_md, word_count, est_level, comments_url,
-         audio_url, audio_mime, audio_bytes, duration_ms, transcript_url, transcript_type, chapters_url, artwork_url, season, episode,
-         state, document_id, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [uuidv7(), feed_id, it.guid, it.url, it.title, it.author ?? null, it.published_at ?? null, it.excerpt,
-        content_md ?? null, content_md ? countWords(content_md) : null, level ?? null, it.comments_url ?? null,
-        it.audio_url ?? null, it.audio_mime ?? null, it.audio_bytes ?? null, it.duration_ms ?? null,
-        it.transcript_url ?? null, it.transcript_type ?? null, it.chapters_url ?? null, it.artwork_url ?? null,
-        it.season ?? null, it.episode ?? null,
-        doc ? (Number(doc.shelved) ? 'saved' : 'seen') : 'new', doc?.id ?? null, t, t]);
-    added++;
+    if (it.url) newUrls.add(it.url);
+    if (it.audio_url) newAudioUrls.add(it.audio_url);
+    prepared.push({ it, content_md, word_count: content_md ? wc : null, level });
   }
+
+  const docByUrl = new Map<string, { id: string; shelved: number }>();
+  const docByAudio = new Map<string, { id: string; shelved: number }>();
+  if (newUrls.size || newAudioUrls.size) {
+    const conds: string[] = [];
+    const args: string[] = [];
+    if (newUrls.size) {
+      const list = [...newUrls];
+      conds.push(`(source_type IN ('url', 'podcast') AND source_uri IN (${list.map(() => '?').join(',')}))`);
+      args.push(...list);
+    }
+    if (newAudioUrls.size) {
+      const list = [...newAudioUrls];
+      conds.push(`(source_type = 'podcast' AND media_url IN (${list.map(() => '?').join(',')}))`);
+      args.push(...list);
+    }
+    const docs = await ctx.db.all<{ id: string; shelved: number; source_uri: string | null; media_url: string | null }>(
+      `SELECT id, shelved, source_uri, media_url FROM documents WHERE deleted_at IS NULL AND (${conds.join(' OR ')})`,
+      args,
+    );
+    for (const d of docs) {
+      if (d.source_uri && !docByUrl.has(d.source_uri)) docByUrl.set(d.source_uri, d);
+      if (d.media_url && !docByAudio.has(d.media_url)) docByAudio.set(d.media_url, d);
+    }
+  }
+
+  let added = 0;
+  await ctx.db.transaction(async tx => {
+    for (const { it, content_md, word_count, existingId, level } of prepared) {
+      if (existingId) {
+        await tx.run(
+          `UPDATE feed_items SET url = ?, title = ?, author = ?, published_at = COALESCE(?, published_at), excerpt = ?,
+             content_md = COALESCE(?, content_md), word_count = COALESCE(?, word_count), comments_url = ?,
+             audio_url = COALESCE(?, audio_url), audio_mime = COALESCE(?, audio_mime), audio_bytes = COALESCE(?, audio_bytes),
+             duration_ms = COALESCE(?, duration_ms), transcript_url = COALESCE(?, transcript_url), transcript_type = COALESCE(?, transcript_type),
+             chapters_url = COALESCE(?, chapters_url), artwork_url = COALESCE(?, artwork_url),
+             season = COALESCE(?, season), episode = COALESCE(?, episode), updated_at = ?
+           WHERE id = ? AND (url != ? OR title != ? OR excerpt != ? OR COALESCE(content_md, '') != COALESCE(?, content_md, '')
+             OR COALESCE(audio_url, '') != COALESCE(?, audio_url, '') OR COALESCE(transcript_url, '') != COALESCE(?, transcript_url, ''))`,
+          [it.url, it.title, it.author ?? null, it.published_at ?? null, it.excerpt,
+            content_md ?? null, word_count, it.comments_url ?? null,
+            it.audio_url ?? null, it.audio_mime ?? null, it.audio_bytes ?? null,
+            it.duration_ms ?? null, it.transcript_url ?? null, it.transcript_type ?? null,
+            it.chapters_url ?? null, it.artwork_url ?? null, it.season ?? null, it.episode ?? null, t,
+            existingId, it.url, it.title, it.excerpt, content_md ?? null, it.audio_url ?? null, it.transcript_url ?? null]);
+        continue;
+      }
+      const doc = docByUrl.get(it.url) ?? (it.audio_url ? docByAudio.get(it.audio_url) : undefined);
+      await tx.run(
+        `INSERT INTO feed_items(id, feed_id, guid, url, title, author, published_at, excerpt, content_md, word_count, est_level, comments_url,
+           audio_url, audio_mime, audio_bytes, duration_ms, transcript_url, transcript_type, chapters_url, artwork_url, season, episode,
+           state, document_id, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [uuidv7(), feed_id, it.guid, it.url, it.title, it.author ?? null, it.published_at ?? null, it.excerpt,
+          content_md ?? null, word_count, level ?? null, it.comments_url ?? null,
+          it.audio_url ?? null, it.audio_mime ?? null, it.audio_bytes ?? null, it.duration_ms ?? null,
+          it.transcript_url ?? null, it.transcript_type ?? null, it.chapters_url ?? null, it.artwork_url ?? null,
+          it.season ?? null, it.episode ?? null,
+          doc ? (Number(doc.shelved) ? 'saved' : 'seen') : 'new', doc?.id ?? null, t, t]);
+      added++;
+    }
+  });
   return added;
 }
 

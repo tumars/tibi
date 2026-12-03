@@ -25,4 +25,13 @@ describe('throttle.flush', () => {
     t.flush();
     expect(fn).toHaveBeenCalledTimes(1);
   });
+
+  it('cancel 丢弃未触发的尾部调用', () => {
+    const fn = vi.fn();
+    const t = throttle(fn, 1500);
+    t('a'); t('b');
+    t.cancel();
+    vi.advanceTimersByTime(5000);
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
 });

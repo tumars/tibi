@@ -7,10 +7,8 @@ import { gradeAnswer, judgeTyped, normalizeAnswer } from './grade.js';
 import { forecast, makeStep, pickCardType, pickDistractors, shuffle } from './queue.js';
 import { getCard, getCardByTerm, getTerm, termContexts } from './repo.js';
 import { applyRating } from './session.js';
-import { startOfToday } from '../shared/cards.js';
+import { LIVE_CARD_SQL, startOfToday } from '../shared/cards.js';
 import { dateKey } from '../stats/rollup.js';
-
-const LIVE_CARD = 'c.deleted_at IS NULL AND c.suspended = 0 AND t.deleted_at IS NULL AND t.in_wordbook = 1 AND t.status <= 5 AND (t.paused_until IS NULL OR t.paused_until <= ?)';
 
 /** 复习相关的能力（06 §5）：技能、MCP、界面共用 */
 export const reviewCapabilities: CapabilityMap = {
@@ -19,14 +17,21 @@ export const reviewCapabilities: CapabilityMap = {
     params: Type.Object({ range: Type.Optional(Type.Union([Type.Literal(7), Type.Literal(30), Type.Literal(90)])) }),
     async run(p, ctx) {
       const t = now(); const day = startOfToday(t); const range = p.range ?? 30;
-      const q = async (sql: string, params: unknown[] = []) => Number((await ctx.db.get<{ n: number }>(sql, params as never))?.n ?? 0);
-      const FROM = 'FROM cards c JOIN terms t ON t.id = c.term_id';
-      const due = await q(`SELECT count(*) AS n ${FROM} WHERE ${LIVE_CARD} AND c.state != 0 AND c.due <= ?`, [t, t]);
-      const overdue = await q(`SELECT count(*) AS n ${FROM} WHERE ${LIVE_CARD} AND c.state != 0 AND c.due < ?`, [t, day]);
-      const new_available = await q(`SELECT count(*) AS n ${FROM} WHERE ${LIVE_CARD} AND c.state = 0`, [t]);
-      const today_reviews = await q('SELECT count(*) AS n FROM review_logs_valid WHERE reviewed_at >= ?', [day]);
+      const agg = await ctx.db.get<{ due: number; overdue: number; new_available: number; leeches: number }>(
+        `SELECT
+           COALESCE(SUM(CASE WHEN c.state != 0 AND c.due <= ? THEN 1 ELSE 0 END), 0) AS due,
+           COALESCE(SUM(CASE WHEN c.state != 0 AND c.due < ? THEN 1 ELSE 0 END), 0) AS overdue,
+           COALESCE(SUM(CASE WHEN c.state = 0 THEN 1 ELSE 0 END), 0) AS new_available,
+           COALESCE(SUM(CASE WHEN c.lapses >= 3 THEN 1 ELSE 0 END), 0) AS leeches
+         FROM cards c JOIN terms t ON t.id = c.term_id WHERE ${LIVE_CARD_SQL}`,
+        [t, day, t],
+      );
+      const due = Number(agg?.due ?? 0);
+      const overdue = Number(agg?.overdue ?? 0);
+      const new_available = Number(agg?.new_available ?? 0);
+      const leeches = Number(agg?.leeches ?? 0);
+      const today_reviews = Number((await ctx.db.get<{ n: number }>('SELECT count(*) AS n FROM review_logs_valid WHERE reviewed_at >= ?', [day]))?.n ?? 0);
       const logs = await ctx.db.get<{ n: number; ok: number }>('SELECT count(*) AS n, COALESCE(sum(CASE WHEN rating > 1 THEN 1 ELSE 0 END), 0) AS ok FROM review_logs_valid WHERE reviewed_at >= ?', [t - range * 86_400_000]);
-      const leeches = await q(`SELECT count(*) AS n ${FROM} WHERE ${LIVE_CARD} AND c.lapses >= 3`, [t]);
       // 按本地日期算连续复习天数（避免 UTC 整除与本地 startOfToday 跨时区错位）
       const reviewRows = await ctx.db.all<{ reviewed_at: number }>('SELECT reviewed_at FROM review_logs_valid WHERE reviewed_at >= ? ORDER BY reviewed_at DESC', [t - 400 * 86_400_000]);
       const set = new Set(reviewRows.map(r => dateKey(Number(r.reviewed_at))));
@@ -111,7 +116,7 @@ export const reviewCapabilities: CapabilityMap = {
         const step = await makeStep(ctx.db, ctx.dict, { card, term }, type);
         type = step.card_type;
         const target = step.context.surface ?? term.text_display;
-        items.push({ term_id: id, term: term.text_display, card_type: type, prompt: type === 'cloze' ? step.context.sentence.replace(new RegExp(`\\b${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'), '____') : step.context.sentence, answer: type === 'choice' ? [step.options!.find(o => o.id === (step as { correct_option?: string }).correct_option)!.text] : step.context.answer, options: step.options?.map(o => ({ text: o.text, from: o.from })), context: step.context.id ? { sentence_id: step.context.id, sentence: step.context.sentence } : undefined });
+        items.push({ term_id: id, term: term.text_display, card_type: type, prompt: type === 'cloze' ? step.context.sentence.replace(new RegExp(`\\b${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'), '____') : step.context.sentence, answer: type === 'choice' ? [step.options!.find(o => o.id === (step as { correct_option?: string }).correct_option)!.text] : step.context.answer, options: step.options?.map(o => ({ text: o.text, from: o.from })), context: step.context.id ? { ...(step.context.sentence_id ? { sentence_id: step.context.sentence_id } : {}), sentence: step.context.sentence } : undefined });
       }
       return { items: shuffle(items) };
     },

@@ -51,8 +51,8 @@ export function useReviewSession(opts: { ahead?: boolean } = {}) {
     setSession({ ...s, cursor: n }); setPhase({ kind: 'ask' }); setTyped(''); setHints(0); t0.current = Date.now();
   }, []);
 
-  const answer = useCallback(async (a: { choice?: string; typed?: string; self_rating?: Rating }) => {
-    if (!session || !item || busy.current) return;
+  const answer = useCallback(async (a: { choice?: string; typed?: string; self_rating?: Rating }): Promise<AnswerResult | undefined> => {
+    if (!session || !item || busy.current) return undefined;
     busy.current = true;
     try {
       const r = await rpc.call('review.answer', { session_id: session.session_id, step: item.step, answer: a, hints, duration_ms: Date.now() - t0.current });
@@ -76,7 +76,8 @@ export function useReviewSession(opts: { ahead?: boolean } = {}) {
           toast(errorInfo(refreshErr).message, { kind: 'err' });
         }
       }
-    } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); }
+      return r;
+    } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); return undefined; }
     finally { busy.current = false; }
   }, [session, item, hints]);
 

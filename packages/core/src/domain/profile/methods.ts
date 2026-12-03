@@ -46,7 +46,7 @@ export const profileMethods: MethodMap = {
   'settings.get': method(Type.Object({ keys: Type.Optional(Type.Array(Type.String())) }), async (p, ctx) => {
     const rows = p.keys?.length
       ? await ctx.db.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key IN (${p.keys.map(() => '?').join(',')})`, p.keys)
-      : await ctx.db.all<{ key: string; value: string }>("SELECT key, value FROM settings WHERE key NOT LIKE 'practice.pending.%'");
+      : await ctx.db.all<{ key: string; value: string }>("SELECT key, value FROM settings WHERE key NOT LIKE 'practice.pending.%' AND key != 'radio.catalog.cache'");
     return Object.fromEntries(rows.map(r => [r.key, j.parse<unknown>(r.value, null)]));
   }, 'reader.*、tts.*、ui.* 等键值'),
 
@@ -116,10 +116,10 @@ export const profileMethods: MethodMap = {
     const r = await ctx.db.get<{ id: string; kind: string; protocol: string; base_url: string | null; model: string; secret_ref: string | null }>('SELECT id, kind, protocol, base_url, model, secret_ref FROM providers WHERE id = ? AND deleted_at IS NULL', [p.id]);
     if (!r) throw new TibiError('not_found', '没有这个服务商');
     const key = r.secret_ref ? await ctx.platform.getSecret(r.secret_ref) : undefined;
-    if (!key) return { ok: false, error: '还没有填 API Key' };
+    if (!key && r.protocol !== 'ollama') return { ok: false, error: '还没有填 API Key' };
     if (r.kind === 'asr') {
       if (!ctx.platform.testAsr) return { ok: false, error: '当前运行环境不支持云端语音转写测试' };
-      return ctx.platform.testAsr({ protocol: r.protocol, base_url: r.base_url ?? undefined, model: r.model, api_key: key });
+      return ctx.platform.testAsr({ protocol: r.protocol, base_url: r.base_url ?? undefined, model: r.model, api_key: key ?? '' });
     }
     if (!ctx.ai) return { ok: false, error: '这里不能调用模型' };
     try {

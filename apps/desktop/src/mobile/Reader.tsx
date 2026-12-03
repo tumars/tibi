@@ -99,7 +99,7 @@ export function MReader({ onImmersive }: { onImmersive: (on: boolean) => void })
   useEffect(() => {
     const flush = () => save.flush();
     addEventListener('pagehide', flush);
-    return () => { removeEventListener('pagehide', flush); flush(); };
+    return () => { removeEventListener('pagehide', flush); flush(); save.cancel(); };
   }, [secId, save]);
   const onScroll = useCallback(() => {
     const el = scroll.current; if (!el || !content) return;
@@ -201,18 +201,21 @@ function TibiChat({ conv, pending, context }: { conv?: string; pending?: { key: 
   </>;
 }
 
-/** 词卡面板（J5）：AI 语境释义、词典、六档熟练度、忽略、问 Tibi */
+/** 词卡面板（J5）：AI 语境释义（与桌面一致：有缓存直接展示，未缓存按需点击触发）、词典、六档熟练度、忽略、问 Tibi */
 function WordSheet({ card, onClose, onStatus, onAsk }: { card?: { word: string; sentence: Sentence }; onClose: () => void; onStatus: (text: string, s: Status) => void; onAsk: (w: string) => void }) {
   const [data, setData] = useState<Result<'terms.lookup'>>();
   const [status, setStatus] = useState<Status>();
-  const [ctxm, setCtxm] = useState<string>();
+  const [ctxm, setCtxm] = useState<{ state: 'idle' | 'loading' | 'ok' | 'err'; text?: string }>();
   const modelOk = useCore(s => !!s.status?.models.ok);
   const [detail, setDetail] = useState<Result<'terms.get'>>();
   const lastLookup = useRef<typeof card>(undefined);
+  const aliveRef = useRef(true);
   useEffect(() => { setDetail(undefined); const tid = data?.term?.id; if (tid) rpc.call('terms.get', { id: tid }).then(setDetail, () => undefined); }, [data?.term?.id]);
   useEffect(() => {
-    if (!card) { lastLookup.current = undefined; return; }
-    let alive = true; setData(undefined); setCtxm(undefined);
+    if (!card) { lastLookup.current = undefined; aliveRef.current = false; return; }
+    let alive = true;
+    aliveRef.current = true;
+    setData(undefined); setStatus(undefined); setCtxm(undefined);
     rpc.call('terms.lookup', { text: card.word, sentence_id: card.sentence.id }).then(r => {
       if (!alive) return; setData(r); setStatus(r.term?.status);
       if (lastLookup.current !== card && (r.dict || r.term || r.context_meaning)) {
@@ -220,12 +223,20 @@ function WordSheet({ card, onClose, onStatus, onAsk }: { card?: { word: string; 
         trackUsage('word_lookup_used', 'reader');
       }
       if (r.term && r.status_change) onStatus(r.term.text, r.status_change.to);
-      if (r.context_meaning) setCtxm(r.context_meaning);
-      else if (modelOk && (r.dict || r.term)) rpc.call('terms.context_meaning', { text: card.word, sentence_id: card.sentence.id }).then(m => { if (alive) setCtxm(m.meaning); }, () => undefined);
+      if (r.context_meaning) setCtxm({ state: 'ok', text: r.context_meaning });
+      else if (modelOk && (r.dict || r.term)) setCtxm({ state: 'idle' });
     }, e => toast(errorInfo(e).message, { kind: 'err' }));
-    return () => { alive = false; };
+    return () => { alive = false; aliveRef.current = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [card, modelOk]);
+  const explain = () => {
+    if (!card) return;
+    setCtxm({ state: 'loading' });
+    rpc.call('terms.context_meaning', { text: card.word, sentence_id: card.sentence.id }).then(
+      m => { if (aliveRef.current) setCtxm({ state: 'ok', text: m.meaning }); },
+      e => { if (aliveRef.current) setCtxm({ state: 'err', text: errorInfo(e).message }); },
+    );
+  };
   const favorite = async (id: string, fav: boolean) => {
     try { await rpc.call('terms.favoriteContext', { id, favorite: fav }); setDetail(d => d && { ...d, contexts: d.contexts.map(x => x.id === id ? { ...x, is_favorite: fav } : x) }); }
     catch (e) { toast(errorInfo(e).message, { kind: 'err' }); }
@@ -243,7 +254,10 @@ function WordSheet({ card, onClose, onStatus, onAsk }: { card?: { word: string; 
     <Sheet open={!!card} onClose={onClose} className="wc">
       <div className="h"><b>{head}</b>{data?.dict?.phonetic && <span className="ipa">/{data.dict.phonetic}/</span>}<SpeakButtons text={head} size={18} className="say" /></div>
       {data?.card_created && <div className="added">{tl('已加入复习')}<button onClick={() => void setS(97 as Status)}>{tl('其实认识')}</button></div>}
-      {(ctxm || modelOk) && <div className="ai"><span className="tag">✦ {tl('在这句里')}</span>{ctxm ?? '…'}</div>}
+      {ctxm?.state === 'idle' && <button className="ai" onClick={explain}><span className="tag">✦ {tl('在这句里')}</span>{tl('查看语境释义')}</button>}
+      {ctxm?.state === 'loading' && <div className="ai"><span className="tag">✦ {tl('在这句里')}</span>{tl('正在看这句话…')}</div>}
+      {ctxm?.state === 'ok' && <div className="ai"><span className="tag">✦ {tl('在这句里')}</span>{ctxm.text}</div>}
+      {ctxm?.state === 'err' && <div className="ai"><span className="tag">✦ {tl('在这句里')}</span>{ctxm.text}</div>}
       <div className="dict">{data?.term?.meaning || data?.dict?.translation || (data && !data.dict ? tl('词典里没有这个词') : '')}</div>
       <div className="stages">{([0, 1, 2, 3, 4, 5] as Status[]).map(s => <button key={s} data-s={s} className={`${status === s ? 'on' : ''}${status !== undefined && status <= 5 && s <= status ? ' fill' : ''}`} onClick={() => void setS(s)}><i />{STATUS_NAMES[s]}</button>)}</div>
       <div className="row"><button className="btn" onClick={() => void setS(98 as Status)}>{tl('忽略')}</button><button className="btn tint" onClick={() => onAsk(head)}>{tl('问 Tibi')}</button></div>

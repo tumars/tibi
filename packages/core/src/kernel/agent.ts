@@ -58,7 +58,7 @@ export async function resolveModelFromProviders(ctx: Ctx, tier: Tier, provider_i
   type Row = { id: string; protocol: string; base_url: string | null; model: string; secret_ref: string | null; name: string };
   const row = provider_id
     ? await ctx.db.get<Row>("SELECT id, protocol, base_url, model, secret_ref, name FROM providers WHERE id = ? AND deleted_at IS NULL", [provider_id])
-    : await ctx.db.get<Row>("SELECT id, protocol, base_url, model, secret_ref, name FROM providers WHERE kind = 'llm' AND deleted_at IS NULL AND (tier = ? OR is_default = 1) ORDER BY CASE WHEN tier = ? THEN 0 ELSE 1 END LIMIT 1", [tier, tier]);
+    : await ctx.db.get<Row>("SELECT id, protocol, base_url, model, secret_ref, name FROM providers WHERE kind = 'llm' AND deleted_at IS NULL AND (tier = ? OR is_default = 1) ORDER BY CASE WHEN tier = ? THEN 0 ELSE 1 END, is_default DESC, created_at ASC LIMIT 1", [tier, tier]);
   if (!row || !row.model) throw new TibiError('model_unavailable', '还没有连接模型。在设置里填 API Key 之后再试');
   const apiKey = row.secret_ref ? await ctx.platform.getSecret(row.secret_ref) : undefined;
   if (!apiKey && row.protocol !== 'ollama') throw new TibiError('model_unavailable', `${row.name} 的 API Key 不见了。在设置里重新填写`);
@@ -173,7 +173,7 @@ export async function runSkill(deps: AgentDeps, args: RunSkillArgs): Promise<Run
   try {
     // 挂全局映射与 URL 白名单放在 try 内，确保任何异常都能在 finally 清理
     if (conv) {
-      for (const part of input) if (!part.text.startsWith('<attachment>')) for (const url of part.text.match(/https?:\/\/[^\s<>"'）)]+/g) ?? []) choose(run.id, url);
+      for (const part of input) if (!part.text.startsWith('<attachment>')) for (const url of part.text.match(/https?:\/\/[^\s<>"'）)，。！？；：、]+/g) ?? []) choose(run.id, url);
       presenters.set(run.id, (spec, step) => {
         const block: WidgetBlock = { ...spec, type: 'widget', id: uuidv7(), v: 1 };
         blocks.push(block);
@@ -195,7 +195,7 @@ export async function runSkill(deps: AgentDeps, args: RunSkillArgs): Promise<Run
       config: {
         systemPrompt, tools,
         model: { model: resolved.model, provider: resolved.provider, apiKey: resolved.apiKey, thinking: tier === 'deep' ? 'medium' : 'off' },
-        version: hash([systemPrompt, ...tools.map(t => `${t.name}${t.deferred ? '?' : ''}`), resolved.provider.id, resolved.model.id].join('\n')),
+        version: hash([systemPrompt, ...tools.map(t => `${t.name}${t.deferred ? '?' : ''}`), resolved.provider.id, resolved.model.id, tier === 'deep' ? 'medium' : 'off'].join('\n')),
       },
       input, inputMessageId,
       lastMessageId: conv ? await convs.lastMessageId(conv, inputMessageId) : undefined,

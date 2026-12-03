@@ -31,7 +31,7 @@ const CARD_SCHEDULE = ['due', 'stability', 'stability_fast', 'difficulty', 'elap
 /** 顺序就是推送和初始导出的顺序：被引用的表在前 */
 export const TABLES: TableSpec[] = [
   { t: 'user_profile', kind: 'put', pk: ['id'] },
-  { t: 'settings', kind: 'put', pk: ['key'], localGlobs: ['tts.*', 'mcp.*', 'backup.*', 'sync.*', 'onboarding.*', 'reminder.*', 'feeds.*', 'radio.*', 'practice.*'] },   // 深浅色在 localStorage，不在库里
+  { t: 'settings', kind: 'put', pk: ['key'], localGlobs: ['tts.*', 'mcp.*', 'backup.*', 'sync.*', 'onboarding.*', 'reminder.*', 'feeds.*', 'radio.*', 'practice.*', 'stats.insight'] },   // 深浅色在 localStorage，不在库里
   { t: 'skills', kind: 'put', pk: ['id'] },
   { t: 'tags', kind: 'put', pk: ['id'], natural: { cols: ['name'], where: 'deleted_at IS NULL', nocase: true } },
   // 订阅列表同步；抓取状态各设备自己的。条目（feed_items）P2 再同步（11 §3.3）

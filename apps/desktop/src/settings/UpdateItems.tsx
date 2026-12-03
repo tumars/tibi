@@ -2,7 +2,7 @@ import { SettingItem } from '../components/ui';
 import { tl } from '../lib/i18n';
 import { DOWNLOAD_PAGE_URL, isAppStore, type UpdateMode } from '../lib/update';
 import { useUpdate } from '../store/update';
-import { openLink } from './AuthorItems';
+import { openExternalLink } from '../lib/external';
 
 const MODES: [UpdateMode, string][] = [
   ['auto', tl('自动下载')],
@@ -30,7 +30,7 @@ export function UpdateItems() {
     : undefined;
 
   const link = (url: string, label: string) => (
-    <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer" onClick={e => void openLink(e)}>{label}</a>
+    <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer" onClick={e => void openExternalLink(e)}>{label}</a>
   );
 
   return <>

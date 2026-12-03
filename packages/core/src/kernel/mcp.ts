@@ -1,7 +1,7 @@
 import { Type } from '@sinclair/typebox';
 import { j, now, type Database } from '../db/driver.js';
 import { uuidv7 } from '../ids.js';
-import { method, type Ctx, type MethodMap } from '../rpc/define.js';
+import { method, validateParams, type Ctx, type MethodMap } from '../rpc/define.js';
 import { TibiError } from '../types.js';
 import { INTERNAL_CAPABILITIES, type CapabilityRegistry } from './capabilities.js';
 import type { Turns } from './turns.js';
@@ -23,7 +23,6 @@ async function settings(db: Database): Promise<{ enabled: boolean; write: Set<st
 function mcpTools(registry: CapabilityRegistry, write: Set<string>, all = false): McpTool[] {
   const out: McpTool[] = [];
   for (const c of registry.listForMcp()) {
-    if (INTERNAL_CAPABILITIES.has(c.name)) continue;
     const isWrite = c.perm !== 'read';
     if (isWrite && !all && !write.has(c.name)) continue;
     const def = registry.get(c.name)!;
@@ -71,9 +70,11 @@ export function makeMcpMethods(deps: { db: Database; registry: CapabilityRegistr
       if (INTERNAL_CAPABILITIES.has(p.name)) throw new TibiError('permission_denied', `${p.name} 不对外开放`);
       const def = registry.get(p.name); if (!def) throw new TibiError('not_found', `没有这项能力：${p.name}`);
       if (def.mcp === false) throw new TibiError('permission_denied', `${p.name} 不对外开放`);
-      if (def.perm === 'read') return registry.call(p.name, p.args ?? {}, deps.makeCtx({ origin: 'mcp' }));
+      const validated = validateParams(def.params, p.args ?? {});
+      const perm = def.permFor ? def.permFor(validated) : def.perm;
+      if (perm === 'read') return registry.call(p.name, validated, deps.makeCtx({ origin: 'mcp' }));
       if (!s.write.has(p.name)) throw new TibiError('permission_denied', `写工具 ${p.name} 没有在 Tibi 的设置里打开`);
-      return callWrite(p.name, p.args ?? {}, p.client);
+      return callWrite(p.name, validated, p.client);
     }, '代理用：tools/call。读直接返回；写要确认时等用户在 Tibi 里点（最多 5 分钟）'),
   };
 }

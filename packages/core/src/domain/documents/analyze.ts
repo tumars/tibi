@@ -2,7 +2,7 @@ import { j, now, type Database } from '../../db/driver.js';
 import { uuidv7 } from '../../ids.js';
 import type { Ctx } from '../../rpc/define.js';
 import { TibiError, type EpisodeChapter, type PreVocabItem, type SpokenExpression, type TranslationState } from '../../types.js';
-import { getDocument, listSections, listSentences } from './repo.js';
+import { getDocument, listSectionsMeta, listSentences } from './repo.js';
 
 /**
  * 导入后的 AI 分析（00 §3.1、05 §4.3、17 §3.2）：
@@ -39,7 +39,7 @@ function fmtTimeSec(ms: number): string {
 async function documentText(db: Database, document_id: string, withTimestamps = false): Promise<{ text: string; sentences: { text: string; start_ms?: number; speaker?: string }[] }> {
   let out = '';
   const collected: { text: string; start_ms?: number; speaker?: string }[] = [];
-  for (const sec of await listSections(db, document_id)) {
+  for (const sec of await listSectionsMeta(db, document_id)) {
     for (const s of await listSentences(db, sec.id)) {
       const start_ms = s.start_ms != null ? Number(s.start_ms) : undefined;
       collected.push({ text: s.text, start_ms, speaker: s.speaker ?? undefined });
@@ -68,13 +68,13 @@ type AnyTask = ArticleTask | EpisodeTask;
 
 const PROMPTS: Record<AnyTask, () => string> = {
   summary: () => `你是英语阅读助手。${RULES}
-输出格式：{"summary": "3–5 句中文总结，讲清主旨和主要论点", "keywords": ["3–6 个英文关键词"], "advice": "一两句中文阅读建议，说怎么读这篇（先看总结 / 直接读 / 重点关注哪类词），不要客套"}`,
+输出格式：{"summary": "3–5 句中文总结，讲清主旨和主要论点", "advice": "一两句中文阅读建议，说怎么读这篇（先看总结 / 直接读 / 重点关注哪类词），不要客套"}`,
   phrases: () => `你是英语阅读助手。从文章里挑 5–8 个值得学习的英文短语或固定搭配（不是单词，不要太基础的），必须原样出现在文中。${RULES}
 输出格式：{"phrases": [{"text": "原文里的短语", "zh": "在这篇文章里的中文意思，不超过 20 字"}]}`,
   hard_sentences: () => `你是英语阅读助手。从文章里挑 2–3 句结构最难的长句，原样摘出，给出通顺的中文译文，并用一句话点出结构（主干、从句、倒装等）。${RULES}
 输出格式：{"hard_sentences": [{"s": "原句", "zh": "译文。结构：……"}]}`,
   episode_summary: () => `你是英语播客听读助手。${RULES}
-输出格式：{"summary": "3–5 句中文导听总结，概括本期播客核心话题与嘉宾观点", "keywords": ["3–6 个英文关键词"], "advice": "一两句中文听读建议，说明语体/话题背景，建议先看听前词表再盲听还是直接对照听，不要客套"}`,
+输出格式：{"summary": "3–5 句中文导听总结，概括本期播客核心话题与嘉宾观点", "advice": "一两句中文听读建议，说明语体/话题背景，建议先看听前词表再盲听还是直接对照听，不要客套"}`,
   chapters: () => `你是英语播客听读助手。根据带 [MM:SS] 时间戳的逐字稿，把这期节目分成 3–7 个语义章节（时间单调递增，时间单位为秒）。${RULES}
 输出格式：{"chapters": [{"start_sec": 0, "title_zh": "简短中文小标题（≤14字）", "title_en": "Short English title", "summary": "一句话中文概括（≤36字）"}]}`,
   pre_vocab: () => `你是英语播客听读助手。从逐字稿里挑 5–8 个最影响听懂的核心词或专有名词（跳过太基础的词），必须原样出现在文中，便于听前 30 秒预习。${RULES}
@@ -85,9 +85,11 @@ const PROMPTS: Record<AnyTask, () => string> = {
 
 export async function putAiResult(db: Database, document_id: string, task: string, output: unknown, model: string) {
   const t = now();
-  await db.run('UPDATE ai_results SET deleted_at = ?, updated_at = ? WHERE scope = ? AND target_id = ? AND task = ? AND deleted_at IS NULL', [t, t, 'document', document_id, task]);
-  await db.run('INSERT OR REPLACE INTO ai_results(id, scope, target_id, task, prompt_version, provider_id, model, output, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
-    [uuidv7(), 'document', document_id, task, ANALYZE_PROMPT_VERSION, null, model, j.str(output), t, t]);
+  await db.transaction(async tx => {
+    await tx.run('UPDATE ai_results SET deleted_at = ?, updated_at = ? WHERE scope = ? AND target_id = ? AND task = ? AND deleted_at IS NULL', [t, t, 'document', document_id, task]);
+    await tx.run('INSERT OR REPLACE INTO ai_results(id, scope, target_id, task, prompt_version, provider_id, model, output, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+      [uuidv7(), 'document', document_id, task, ANALYZE_PROMPT_VERSION, null, model, j.str(output), t, t]);
+  });
 }
 
 /** 跑一个子任务；返回 'ok' / 'deferred' / 'failed' */
@@ -171,7 +173,10 @@ export async function analyzeDocument(ctx: Ctx, document_id: string): Promise<{ 
   const tasks: AnyTask[] = isEpisode
     ? (['episode_summary', ...(hasOfficialChapters ? [] : (['chapters'] as const)), 'pre_vocab', 'spoken_expressions'])
     : ['summary', 'phrases', 'hard_sentences'];
-  const states = await Promise.all(tasks.map(task => runTask(ctx, document_id, task, text, o).catch(() => 'failed' as const)));
+  const states = await Promise.all(tasks.map(task => runTask(ctx, document_id, task, text, o).catch(e => {
+    console.error('[analyze] 子任务失败', document_id, task, e instanceof Error ? e.message : e);
+    return 'failed' as const;
+  })));
   const ai_status = states.every(s => s === 'ok') ? 'done' : states.some(s => s === 'deferred') ? 'deferred' : 'failed';
   const t = now();
   await ctx.db.run('UPDATE documents SET ai_status = ?, updated_at = ? WHERE id = ?', [ai_status, t, document_id]);
@@ -207,7 +212,16 @@ export async function translateSection(ctx: Ctx, section_id: string, sentence_id
       const r = parseJsonLoose<string[]>(out.text);
       if (!Array.isArray(r) || r.length !== batch.length) throw new Error('模型没有返回完整译文，请重试');
       const t = now();
-      for (let k = 0; k < batch.length; k++) if (typeof r[k] === 'string' && r[k]!.trim()) { await ctx.db.run('UPDATE sentences SET translation = ?, updated_at = ? WHERE id = ?', [r[k]!.trim(), t, batch[k]!.id]); state.completed++; }
+      let done = 0;
+      await ctx.db.transaction(async tx => {
+        for (let k = 0; k < batch.length; k++) {
+          if (typeof r[k] === 'string' && r[k]!.trim()) {
+            await tx.run('UPDATE sentences SET translation = ?, updated_at = ? WHERE id = ?', [r[k]!.trim(), t, batch[k]!.id]);
+            done++;
+          }
+        }
+      });
+      state.completed += done;
       if (r.some(s => typeof s !== 'string' || !s.trim())) throw new Error('部分句子没有生成译文，请重试');
       changed();
     }

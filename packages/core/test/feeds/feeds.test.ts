@@ -230,4 +230,15 @@ describe('订阅和书架、找文章', () => {
     expect(await core.call('documents.list', {})).toMatchObject({ total: 1, items: [{ id, shelved: true }] });
     expect((await core.call<{ items: { state: string }[] }>('feeds.items', { filter: 'saved' })).items[0]!.state).toBe('saved');
   });
+
+  it('OPML 导入对大小写/锚点归一化后相同的重复 URL 去重，不触发 UNIQUE 冲突', async () => {
+    const { core } = await setup(() => undefined);
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>Dup</title></head><body>
+  <outline type="rss" text="Feed A" xmlUrl="https://Example.com/feed.xml" />
+  <outline type="rss" text="Feed B" xmlUrl="https://example.com/feed.xml#top" />
+</body></opml>`;
+    const r = await core.call<{ added: number; skipped: number; invalid: number }>('feeds.importOpml', { xml });
+    expect(r).toMatchObject({ added: 1, skipped: 1, invalid: 0 });
+  });
 });

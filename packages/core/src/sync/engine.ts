@@ -35,12 +35,15 @@ const enc = (o: unknown) => strToU8(JSON.stringify(o));
 const dec = <T>(d: Uint8Array | undefined): T | undefined => { if (!d) return undefined; try { return JSON.parse(strFromU8(d)) as T; } catch { return undefined; } };
 const SAFE_DEVICE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
+const globCache = new WeakMap<string[], RegExp[]>();
 function matchesLocalGlobs(globs: string[] | undefined, key: string): boolean {
   if (!globs?.length) return false;
-  return globs.some(g => {
-    const re = new RegExp('^' + g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
-    return re.test(key);
-  });
+  let regexes = globCache.get(globs);
+  if (!regexes) {
+    regexes = globs.map(g => new RegExp('^' + g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$'));
+    globCache.set(globs, regexes);
+  }
+  return regexes.some(re => re.test(key));
 }
 
 export class SyncEngine {
@@ -95,7 +98,7 @@ export class SyncEngine {
     if (!id || (await this.get('library_id')) !== lib?.library_id) {
       id = uuidv7(this.wall());
       await this.db.run('DELETE FROM sync_clocks'); await this.db.run('DELETE FROM sync_peers'); await this.db.run('DELETE FROM sync_outbox');
-      await this.set('push_seq', 0); await this.set('hlc', null);
+      await this.set('push_seq', 0); await this.set('hlc', null); await this.set('device_file_at', null);
     }
     if (!lib) { lib = { library_id: uuidv7(this.wall()), format: FORMAT, created_at: this.wall(), created_by: id }; await this.backend.write('library.json', enc(lib)); }
     await this.set('device_id', id); await this.set('node', id.replace(/-/g, '').slice(-6));
@@ -155,10 +158,10 @@ export class SyncEngine {
       const cols = await this.cols(spec.t);
       const conds: string[] = [];
       for (const g of spec.localGlobs ?? []) conds.push(`key NOT GLOB '${g}'`);
-      // 0011 系统裁剪的本地默认源不作为 deleted_at 墓碑全量导出；仅当 deleted_at 与 0011 记下的时间戳一致时跳过，保留后续用户手动删除
-      if (spec.t === 'feeds') conds.push("NOT (deleted_at IS NOT NULL AND EXISTS (SELECT 1 FROM sync_state WHERE key = 'pruned_0011.' || feeds.id AND value = CAST(feeds.deleted_at AS TEXT)))");
+      // 0011 / 0012 系统裁剪的本地默认源不作为 deleted_at 墓碑全量导出；仅当 deleted_at 与迁移记下的时间戳一致时跳过，保留后续用户手动删除
+      if (spec.t === 'feeds') conds.push("NOT (deleted_at IS NOT NULL AND EXISTS (SELECT 1 FROM sync_state WHERE key IN ('pruned_0011.' || feeds.id, 'pruned_0012.' || feeds.id) AND value = CAST(feeds.deleted_at AS TEXT)))");
       const where = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
-      const has = new Set((await this.db.all<{ name: string }>(`PRAGMA table_info(${spec.t})`)).map(c => c.name));
+      const has = await this.allColumns(spec.t);
       const ts = has.has('updated_at') ? 'updated_at' : has.has('created_at') ? 'created_at' : '0';
       const rows = await this.db.all<Record<string, SqlValue>>(`SELECT ${spec.pk.join(" || '|' || ")} AS __id, ${ts} AS __ts, ${cols.join(', ')} FROM ${spec.t}${where}`);
       for (const r of rows) {
@@ -189,6 +192,7 @@ export class SyncEngine {
     for (const p of await this.db.all<{ device_id: string; last_read_seq: number }>('SELECT device_id, last_read_seq FROM sync_peers')) acks[p.device_id] = Number(p.last_read_seq);
     const d: DeviceFile = { device_id: me.id, name: me.name, platform: this.info.platform, app_version: this.info.app_version, format: FORMAT, head: Number(await this.get('push_seq') ?? 0), last_seen_at: this.wall(), acks };
     await this.backend.write(`devices/${me.id}.json`, enc(d));
+    await this.set('device_file_at', d.last_seen_at);
   }
 
   /** outbox → 批次文件；返回推出去的条数 */
@@ -229,7 +233,7 @@ export class SyncEngine {
   /* ---------- 拉取与合并 ---------- */
   async pull(): Promise<{ pulled: number; tables: Set<string>; errors: number }> {
     const me = await this.device();
-    const tables = new Set<string>(); let pulled = 0; let errors = 0;
+    const tables = new Set<string>(); let pulled = 0; let errors = 0; let acksChanged = false;
     for (const d of await this.readDevices()) {
       if (d.device_id === me.id) continue;
       if (d.format > FORMAT) throw new SyncError('format_newer', '另一台设备的 Tibi 版本更新。升级后才能继续同步。');
@@ -245,7 +249,8 @@ export class SyncEngine {
         if (data) {
           const r = await this.applyFile(data);
           r.tables.forEach(t => tables.add(t)); pulled += r.applied; errors += r.errors;
-          last = base; await this.db.run('UPDATE sync_peers SET last_read_seq = ? WHERE device_id = ?', [base, d.device_id]);
+          last = base; acksChanged = true;
+          await this.db.run('UPDATE sync_peers SET last_read_seq = ? WHERE device_id = ?', [base, d.device_id]);
         }
       }
       for (let seq = last + 1; seq <= d.head; seq++) {
@@ -253,10 +258,15 @@ export class SyncEngine {
         if (!data) break;   // 还没传完，下次再读
         const r = await this.applyFile(data);
         r.tables.forEach(t => tables.add(t)); pulled += r.applied; errors += r.errors;
+        acksChanged = true;
         await this.db.run('UPDATE sync_peers SET last_read_seq = ? WHERE device_id = ?', [seq, d.device_id]);
       }
     }
-    await this.writeDeviceFile();
+    const lastWritten = Number(await this.get('device_file_at') ?? 0);
+    // 无新 ack 且 24 小时内写过设备文件时跳过无意义的 WebDAV PUT；首次建档或 ack 推进时立即写
+    if (acksChanged || !lastWritten || this.wall() - lastWritten >= 24 * 3600_000) {
+      await this.writeDeviceFile();
+    }
     return { pulled, tables, errors };
   }
 
@@ -377,9 +387,20 @@ class Fold {
   }
 }
 
+/** 单列主键本身也是外键的表（如 thread_links.conversation_id → conversations）：按目标表解析别名 */
+const PK_REF_TARGET = new Map<string, string>();
+for (const [target, refs] of Object.entries(REFS)) {
+  for (const r of refs) PK_REF_TARGET.set(`${r.t}.${r.col}`, target);
+}
+
 /** 一批改动的合并（08 §4），在拉取的事务里跑 */
 class Merger {
   constructor(private db: Database, private eng: SyncEngine, private touchedCards: Set<string>) {}
+
+  private async resolvePk(spec: TableSpec, id: string): Promise<string> {
+    const target = PK_REF_TARGET.get(`${spec.t}.${spec.pk[0]}`);
+    return this.alias(target ?? spec.t, id);
+  }
 
   private async alias(t: string, id: string): Promise<string> {
     let cur = id;
@@ -425,7 +446,7 @@ class Merger {
     }
     if (ch.op === 'del') {
       if (spec.localGlobs && matchesLocalGlobs(spec.localGlobs, ch.id)) return false;
-      const id = spec.pk.length === 1 ? await this.alias(ch.t, ch.id) : ch.id;
+      const id = spec.pk.length === 1 ? await this.resolvePk(spec, ch.id) : ch.id;
       const max = (await this.db.get<{ c: string | null }>('SELECT max(c) AS c FROM sync_clocks WHERE t = ? AND id = ?', [ch.t, id]))?.c ?? '';
       if (max && max >= ch.c) return false;
       const w = this.where(spec, id);
@@ -445,7 +466,7 @@ class Merger {
     const avail = await this.eng.columns(ch.t, this.db);
     for (const k of Object.keys(f)) if (!avail.includes(k)) delete f[k];
     const clockFor = (k: string) => (typeof ch.c === 'string' ? ch.c : ch.c[k] ?? '');
-    let id = spec.pk.length === 1 ? await this.alias(ch.t, ch.id) : spec.pk.every(k => k in f) ? spec.pk.map(k => String(f[k])).join('|') : ch.id;
+    let id = spec.pk.length === 1 ? await this.resolvePk(spec, ch.id) : spec.pk.every(k => k in f) ? spec.pk.map(k => String(f[k])).join('|') : ch.id;
     let w = this.where(spec, id);
     let exists = !!(await this.db.get(`SELECT 1 AS x FROM ${ch.t} WHERE ${w.sql}`, w.params));
 
@@ -511,7 +532,19 @@ class Merger {
     }
     const keys = Object.keys(set); if (!keys.length) return false;
     const all = await this.eng.allColumns(ch.t, this.db);
-    await this.db.run(`UPDATE ${ch.t} SET ${keys.map(k => `${k} = ?`).join(', ')}${all.has('updated_at') ? ', updated_at = ?' : ''} WHERE ${w.sql}`, [...keys.map(k => set[k] as SqlValue), ...(all.has('updated_at') ? [now()] : []), ...w.params]);
+    const runUpdate = (vals: Record<string, unknown>) => {
+      const ks = Object.keys(vals);
+      return this.db.run(
+        `UPDATE ${ch.t} SET ${ks.map(k => `${k} = ?`).join(', ')}${all.has('updated_at') ? ', updated_at = ?' : ''} WHERE ${w.sql}`,
+        [...ks.map(k => vals[k] as SqlValue), ...(all.has('updated_at') ? [now()] : []), ...w.params],
+      );
+    };
+    try { await runUpdate(set); }
+    catch (e) {
+      // 每个词只能有一条主语境：对方升级为主语境但本地已有另一条主语境时降为普通语境
+      if (ch.t === 'term_contexts' && set.is_primary) { set.is_primary = 0; await runUpdate(set); }
+      else throw e;
+    }
     for (const k of keys) { const c = clockFor(k) || clockFor('status'), lc = await this.clockOf(ch.t, id, k); await this.db.run('INSERT OR REPLACE INTO sync_clocks(t, id, f, c) VALUES (?, ?, ?, ?)', [ch.t, id, k, c > lc ? c : lc]); }
     return true;
   }
@@ -535,9 +568,26 @@ class Merger {
       await this.db.run("DELETE FROM ai_results WHERE scope = 'document' AND target_id = ?", [from]);
     }
     for (const r of REFS[t] ?? []) {
-      // 对带唯一约束的关联表（document_tags / term_forms / cards / engine_sessions）避免唯一键冲突中止整批
+      // 对带唯一约束的关联表（document_tags / term_forms / cards / engine_sessions / thread_links）避免唯一键冲突中止整批
       await this.db.run(`UPDATE OR IGNORE ${r.t} SET ${r.col} = ? WHERE ${r.col} = ?`, [to, from]);
-      if (['document_tags', 'term_forms', 'engine_sessions'].includes(r.t)) {
+      if (r.t === 'cards') {
+        // 两端都有同一个词的卡片：把冲突卡片的复习记录和别名合并到保留卡片，再删除冲突行，避免 COMMIT 时外键失败
+        const losers = await this.db.all<{ id: string }>('SELECT id FROM cards WHERE term_id = ?', [from]);
+        if (losers.length) {
+          const winner = await this.db.get<{ id: string }>('SELECT id FROM cards WHERE term_id = ?', [to]);
+          if (winner) {
+            for (const loser of losers) {
+              await this.db.run('UPDATE review_logs SET card_id = ? WHERE card_id = ?', [winner.id, loser.id]);
+              await this.db.run('DELETE FROM cards WHERE id = ?', [loser.id]);
+              await this.db.run('UPDATE OR IGNORE sync_clocks SET id = ? WHERE t = ? AND id = ?', [winner.id, 'cards', loser.id]);
+              await this.db.run('DELETE FROM sync_clocks WHERE t = ? AND id = ?', ['cards', loser.id]);
+              await this.db.run('UPDATE sync_outbox SET id = ? WHERE t = ? AND id = ?', [winner.id, 'cards', loser.id]);
+              await this.db.run('INSERT OR REPLACE INTO sync_aliases(t, from_id, to_id) VALUES (?, ?, ?)', ['cards', loser.id, winner.id]);
+            }
+            this.touchedCards.add(winner.id);
+          }
+        }
+      } else if (['document_tags', 'term_forms', 'engine_sessions', 'thread_links'].includes(r.t)) {
         await this.db.run(`DELETE FROM ${r.t} WHERE ${r.col} = ?`, [from]);
       }
     }

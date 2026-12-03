@@ -3,7 +3,7 @@ import { uuidv7 } from '../../ids.js';
 import { normalizeForHash, sha256Hex } from '../../hash.js';
 import type { Ctx } from '../../rpc/define.js';
 import type { TimedSegment } from '../../platform.js';
-import { TibiError, type Genre, type Kind, type Status, type Token, type TranscriptSource } from '../../types.js';
+import { TibiError, type Genre, type Kind, type Status, type Token, type TranscriptSource, type Undo } from '../../types.js';
 import { checkUrlShape } from '../../web/url.js';
 import { alreadyDone, recordUndo, registerUndo } from '../shared/undo.js';
 import { annotateSentences } from '../text/annotate.js';
@@ -18,7 +18,7 @@ import { resolvePreviewEpisode } from '../feeds/preview.js';
 import { linkImported, linkImportedItem } from '../feeds/repo.js';
 import { putAiResult } from './analyze.js';
 import { background } from './imports.js';
-import { docMinutes, getDocument, getDocumentByHash, getDocumentByMediaUrl, insertDocument, insertSection, insertSentence, listSections, listSentences, setDocumentTags, TOKENIZER_VERSION } from './repo.js';
+import { docMinutes, favoriteMediaPaths, getDocument, getDocumentByHash, getDocumentByMediaUrl, insertDocument, insertSection, insertSentence, listSectionsMeta, listSentences, setDocumentTags, TOKENIZER_VERSION } from './repo.js';
 
 /**
  * 导入流水线（00 §3.1、05 §4.3、17 §5.2：固定流水线，不是模型驱动的技能，R10）。
@@ -26,7 +26,7 @@ import { docMinutes, getDocument, getDocumentByHash, getDocumentByMediaUrl, inse
  */
 
 export type ImportSource =
-  | { type: 'text'; text: string; title?: string; generated?: boolean }
+  | { type: 'text'; text: string; title?: string; author?: string; generated?: boolean }
   | { type: 'url'; url: string; /** 网页抓不到标题时用（订阅条目自带的标题） */ title?: string }
   | { type: 'file'; path: string }
   | { type: 'images'; paths: string[] }
@@ -41,6 +41,12 @@ export interface ImportInput {
   origin?: 'user' | 'deeplink' | 'mcp' | 'share' | 'chat';
   /** false：从订阅/电台里直接读，不进书架（默认进） */
   shelve?: boolean;
+  /** true：导入时直接标为收藏（电台单集收藏长期保留） */
+  favorite?: boolean;
+  /** true：电台单集导入同时下载音频到本地（未下载不能播放） */
+  download?: boolean;
+  /** false：仅在列表里下载或收藏，不把未读订阅条目标为已读（默认 true） */
+  mark_seen?: boolean;
 }
 
 /** 一次导入：id 用来对应进度事件；progress 是界面上的一行说明 */
@@ -57,7 +63,6 @@ interface Fetched {
   media_url?: string; media_path?: string; duration_ms?: number; transcript_source?: TranscriptSource;
   timed_segments?: TimedSegment[];
   chapters_url?: string;
-  need_silent_cache?: boolean;
 }
 
 function isAudioExt(ext: string) { return AUDIO_EXTS.includes(ext.toLowerCase()); }
@@ -69,7 +74,7 @@ async function fetchStep(job: ImportRun, ctx: Ctx, input: ImportInput): Promise<
     const md = s.text.replace(/\r\n?/g, '\n').trim();
     if (!md) throw new TibiError('invalid_source', '没有内容');
     const title = s.title?.trim() || titleFromMarkdown(md);
-    return { title, markdown: md, source_type: s.generated ? 'tibi_generated' : 'text' };
+    return { title, ...(s.author?.trim() ? { author: s.author.trim() } : {}), markdown: md, source_type: s.generated ? 'tibi_generated' : 'text' };
   }
   if (s.type === 'url') {
     job.progress('正在抓取网页');
@@ -83,10 +88,10 @@ async function fetchStep(job: ImportRun, ctx: Ctx, input: ImportInput): Promise<
     return { title, author: art.byline, markdown: dropLeadingTitle(art.markdown, title), source_type: 'url', source_uri: page.final_url, published_at: art.published_at, lang: art.lang };
   }
   if (s.type === 'podcast_item') {
-    return fetchPodcastItem(job, ctx, s.id);
+    return fetchPodcastItem(job, ctx, s.id, { allowCloudAsr: !!input.download });
   }
   if (s.type === 'podcast_episode') {
-    return fetchPodcastEpisode(job, ctx, s.feed_url, s.guid);
+    return fetchPodcastEpisode(job, ctx, s.feed_url, s.guid, { allowCloudAsr: !!input.download });
   }
   if (s.type === 'audio') {
     return fetchLocalAudio(job, ctx, s.path, s.transcript_path, s.title);
@@ -147,8 +152,8 @@ interface EpisodePayload {
   notes: string;
 }
 
-/** 共用单集拉取流程：Tier 0 官方字幕（流式 + 静默缓存）> Tier 2 云端 BYOK ASR > 纯听兜底 */
-async function ingestPodcastEpisode(job: ImportRun, ctx: Ctx, ep: EpisodePayload): Promise<Fetched> {
+/** 共用单集拉取流程：Tier 0 官方字幕 >（显式下载时）Tier 2 云端 BYOK ASR > 简介兜底（不再静默下载或流式播远程音频） */
+async function ingestPodcastEpisode(job: ImportRun, ctx: Ctx, ep: EpisodePayload, opts?: { allowCloudAsr?: boolean }): Promise<Fetched> {
   if (!checkUrlShape(ep.audio_url).ok) throw new TibiError('invalid_source', '音频地址不对，或者是本机 / 局域网地址');
   const base: Omit<Fetched, 'markdown'> = {
     title: ep.title,
@@ -172,14 +177,14 @@ async function ingestPodcastEpisode(job: ImportRun, ctx: Ctx, ep: EpisodePayload
         const segs = parseTranscript(page.body, page.content_type || ep.transcript_type || '');
         if (segs.length) {
           const md = buildTranscriptMarkdown(segs);
-          return { ...base, markdown: md, timed_segments: segs, transcript_source: 'rss_vtt', need_silent_cache: true };
+          return { ...base, markdown: md, timed_segments: segs, transcript_source: 'rss_vtt' };
         }
       }
-    } catch { /* 官方字幕拉取失败，优雅降级到 ASR 或纯听 */ }
+    } catch { /* 官方字幕拉取失败，优雅降级到 ASR 或简介 */ }
   }
 
-  // Tier 2：若未优先使用本地离线转写且已配置云端 BYOK ASR，下载并转写
-  const asrCfg = (await prefersLocalAsr(ctx)) ? undefined : await resolveAsrConfig(ctx);
+  // Tier 2：显式下载单集且未优先使用本地离线转写、已配置云端 BYOK ASR 时，下载并转写
+  const asrCfg = opts?.allowCloudAsr && !(await prefersLocalAsr(ctx)) ? await resolveAsrConfig(ctx) : undefined;
   if (asrCfg && ctx.platform.downloadMedia && ctx.platform.transcribeAudio) {
     job.progress('正在下载音频准备转写');
     const cacheKey = await sha256Hex(ep.audio_url).then(h => h.slice(0, 24));
@@ -200,17 +205,19 @@ async function ingestPodcastEpisode(job: ImportRun, ctx: Ctx, ep: EpisodePayload
       const md = buildTranscriptMarkdown(segs);
       return {
         ...base, markdown: md, media_path: dl.path, duration_ms: base.duration_ms ?? tr.duration_ms,
-        timed_segments: segs, transcript_source: 'cloud_asr', need_silent_cache: false,
+        timed_segments: segs, transcript_source: 'cloud_asr',
       };
     }
+    // 音频已下载成功但转写为空，仍保留 media_path，避免白下一次
+    return { ...base, markdown: ep.notes || ep.title, media_path: dl.path, transcript_source: 'none' };
   }
 
-  // 兜底：纯听模式（保留 Show Notes 作为简介正文，流式播放 + 后台静默缓存，随时可补转写或导入字幕）
-  return { ...base, markdown: ep.notes || ep.title, transcript_source: 'none', need_silent_cache: true };
+  // 兜底：保留 Show Notes 作为简介正文；音频等用户显式下载后再落盘
+  return { ...base, markdown: ep.notes || ep.title, transcript_source: 'none' };
 }
 
 /** 播客单集导入（已订阅 feed_items） */
-async function fetchPodcastItem(job: ImportRun, ctx: Ctx, itemId: string): Promise<Fetched> {
+async function fetchPodcastItem(job: ImportRun, ctx: Ctx, itemId: string, opts?: { allowCloudAsr?: boolean }): Promise<Fetched> {
   const row = await ctx.db.get<{
     id: string; feed_id: string; feed_title: string; feed_artwork: string | null;
     url: string; title: string; author: string | null; published_at: number | null; excerpt: string; content_md: string | null;
@@ -238,11 +245,11 @@ async function fetchPodcastItem(job: ImportRun, ctx: Ctx, itemId: string): Promi
     transcript_type: row.transcript_type ?? undefined,
     chapters_url: row.chapters_url ?? undefined,
     notes: (row.content_md || row.excerpt || row.title).trim(),
-  });
+  }, opts);
 }
 
 /** 播客单集免订阅试听导入（来自预览缓存或直接拉取 RSS，不写 feeds 表） */
-async function fetchPodcastEpisode(job: ImportRun, ctx: Ctx, feedUrl: string, guid: string): Promise<Fetched> {
+async function fetchPodcastEpisode(job: ImportRun, ctx: Ctx, feedUrl: string, guid: string, opts?: { allowCloudAsr?: boolean }): Promise<Fetched> {
   const { feed, item } = await resolvePreviewEpisode(ctx, feedUrl, guid);
   const md = item.content_html && ctx.platform.htmlToMarkdown ? (() => { try { return ctx.platform.htmlToMarkdown!(item.content_html!, item.url).trim(); } catch { return ''; } })() : '';
   return ingestPodcastEpisode(job, ctx, {
@@ -258,7 +265,7 @@ async function fetchPodcastEpisode(job: ImportRun, ctx: Ctx, feedUrl: string, gu
     transcript_type: item.transcript_type,
     chapters_url: item.chapters_url,
     notes: (md || item.excerpt || item.title).trim(),
-  });
+  }, opts);
 }
 
 /** 本地音频文件导入（.mp3 / .m4a / .wav / .ogg），可选附带 .vtt/.srt 字幕 */
@@ -354,7 +361,7 @@ registerUndo<{ document_id: string }>('save_document', async (p, ctx) => {
   ctx.events.emit('data.changed', { table: 'documents', ids: [p.document_id] });
 });
 
-interface SaveOut { document_id: string; section_ids: string[]; duplicate: boolean; /** 之前读过但不在书架里，这次导入把它放进了书架 */ shelvedNow?: boolean }
+interface SaveOut { document_id: string; section_ids: string[]; duplicate: boolean; /** 之前读过但不在书架里，这次导入把它放进了书架 */ shelvedNow?: boolean; undo?: Undo }
 
 /** 第三步：入库（documents / sections / sentences），内容哈希去重（播客优先按 media_url 去重） */
 async function saveStep(job: ImportRun, ctx: Ctx, fetched: Fetched, seg: Segmented | undefined, input: ImportInput): Promise<SaveOut> {
@@ -364,8 +371,16 @@ async function saveStep(job: ImportRun, ctx: Ctx, fetched: Fetched, seg: Segment
   const existing = (fetched.media_url ? await getDocumentByMediaUrl(ctx.db, fetched.media_url) : undefined) ?? await getDocumentByHash(ctx.db, hash);
   if (existing) {
     const shelvedNow = input.shelve !== false && Number(existing.shelved) === 0;
-    if (shelvedNow) { await ctx.db.run('UPDATE documents SET shelved = 1, updated_at = ? WHERE id = ?', [now(), existing.id]); ctx.events.emit('data.changed', { table: 'documents', ids: [existing.id] }); }
-    return { document_id: existing.id, section_ids: (await listSections(ctx.db, existing.id)).map(s => s.id), duplicate: !(await alreadyDone(ctx.db, key)), shelvedNow };
+    const favoritedNow = !!input.favorite && Number(existing.is_favorite) === 0;
+    if (shelvedNow || favoritedNow) {
+      const sets: string[] = [];
+      if (shelvedNow) sets.push('shelved = 1');
+      if (favoritedNow) sets.push('is_favorite = 1');
+      await ctx.db.run(`UPDATE documents SET ${sets.join(', ')}, updated_at = ? WHERE id = ?`, [now(), existing.id]);
+      ctx.events.emit('data.changed', { table: 'documents', ids: [existing.id] });
+      if (existing.kind === 'episode') ctx.events.emit('data.changed', { table: 'feed_items' });
+    }
+    return { document_id: existing.id, section_ids: (await listSectionsMeta(ctx.db, existing.id)).map(s => s.id), duplicate: !(await alreadyDone(ctx.db, key)), shelvedNow };
   }
   const genre = input.hints?.genre ?? fetched.genre ?? guessGenre(fetched.markdown, fetched.source_uri);
   const out = await ctx.db.transaction(async tx => {
@@ -377,14 +392,14 @@ async function saveStep(job: ImportRun, ctx: Ctx, fetched: Fetched, seg: Segment
       const document_id = await insertDocument(tx, {
         title: fetched.title, author: fetched.author, kind: 'episode', genre, source_type: fetched.source_type, source_uri: fetched.source_uri,
         lang: 'en', content_hash: hash, word_count, section_count: 1, published_at: fetched.published_at, cover_path: fetched.cover_path,
-        shelved: input.shelve !== false, media_url: fetched.media_url, media_path: fetched.media_path,
+        shelved: input.shelve !== false, is_favorite: !!input.favorite, media_url: fetched.media_url, media_path: fetched.media_path,
         duration_ms: fetched.duration_ms ?? (lastEnd > 0 ? lastEnd : undefined), transcript_source: fetched.transcript_source,
       });
       const section_id = await insertSection(tx, { document_id, idx: 0, title: fetched.title, content_md, word_count });
       await insertTimedSentences(tx, section_id, paras);
       if (input.hints?.tags?.length) await setDocumentTags(tx, document_id, input.hints.tags, { source: 'user' });
-      await recordUndo(tx, ctx, { tool: 'save_document', args: { title: fetched.title }, undo_payload: { document_id }, idempotency_key: key });
-      return { document_id, section_ids: [section_id], duplicate: false };
+      const undo = await recordUndo(tx, ctx, { tool: 'save_document', args: { title: fetched.title }, undo_payload: { document_id }, idempotency_key: key });
+      return { document_id, section_ids: [section_id], duplicate: false, undo };
     }
 
     const s = seg!;
@@ -392,7 +407,7 @@ async function saveStep(job: ImportRun, ctx: Ctx, fetched: Fetched, seg: Segment
       title: fetched.title, author: fetched.author, kind: fetched.kind === 'episode' ? 'episode' : s.kind, genre,
       source_type: fetched.source_type, source_uri: fetched.source_uri, lang: s.lang,
       content_hash: hash, word_count: s.word_count, section_count: s.sections.length, published_at: fetched.published_at,
-      cover_path: fetched.cover_path, shelved: input.shelve !== false,
+      cover_path: fetched.cover_path, shelved: input.shelve !== false, is_favorite: !!input.favorite,
       media_url: fetched.media_url, media_path: fetched.media_path, duration_ms: fetched.duration_ms, transcript_source: fetched.transcript_source,
     });
     const section_ids: string[] = [];
@@ -407,41 +422,63 @@ async function saveStep(job: ImportRun, ctx: Ctx, fetched: Fetched, seg: Segment
       }
     }
     if (input.hints?.tags?.length) await setDocumentTags(tx, document_id, input.hints.tags, { source: 'user' });
-    await recordUndo(tx, ctx, { tool: 'save_document', args: { title: fetched.title }, undo_payload: { document_id }, idempotency_key: key });
-    return { document_id, section_ids, duplicate: false };
+    const undo = await recordUndo(tx, ctx, { tool: 'save_document', args: { title: fetched.title }, undo_payload: { document_id }, idempotency_key: key });
+    return { document_id, section_ids, duplicate: false, undo };
   });
   ctx.events.emit('data.changed', { table: 'documents', ids: [out.document_id] });
   return out;
 }
 
-/** 下载并落盘电台单集音频，同时按 2 GB LRU 清理旧缓存并更新 documents.media_path */
+const activeDownloads = new Map<string, Promise<string>>();
+
+/** 下载并落盘电台单集音频，发射实时进度事件，按 2 GB LRU 清理未收藏旧缓存并更新 documents.media_path */
 async function cacheEpisodeMedia(
   ctx: Ctx,
   document_id: string,
   media_url: string,
-  opts?: { onProgress?: (loaded: number, total?: number) => void },
+  opts?: { onProgress?: (loaded: number, total?: number) => void; signal?: AbortSignal },
 ): Promise<string> {
   if (!checkUrlShape(media_url).ok) throw new TibiError('invalid_source', '音频地址不对，或者是本机 / 局域网地址');
-  const dl = await ctx.platform.downloadMedia!(media_url, document_id, { maxBytes: MAX_AUDIO_BYTES, onProgress: opts?.onProgress });
-  const t = now();
-  await ctx.db.run('UPDATE documents SET media_path = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [dl.path, t, document_id]);
-  if (ctx.platform.pruneMediaCache) {
-    const { removed_paths } = await ctx.platform.pruneMediaCache(DEFAULT_CACHE_LIMIT);
-    for (const rp of removed_paths) {
-      if (rp !== dl.path) await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE media_path = ?', [t, rp]);
-    }
-  }
-  ctx.events.emit('data.changed', { table: 'documents', ids: [document_id] });
-  return dl.path;
-}
+  if (!ctx.platform.downloadMedia) throw new TibiError('invalid_source', '当前运行环境不支持下载本地电台音频');
+  const inFlight = activeDownloads.get(document_id);
+  if (inFlight) return inFlight;
 
-/** 后台静默缓存音频（流式先播、后台落盘，并按 2 GB LRU 清理） */
-function scheduleSilentCache(ctx: Ctx, document_id: string, media_url: string) {
-  if (!ctx.platform.downloadMedia) return;
-  background(`media_cache:${document_id}`, async () => {
-    try { await cacheEpisodeMedia(ctx, document_id, media_url); }
-    catch { /* 静默缓存失败不影响流式播放 */ }
+  const task = (async () => {
+    ctx.events.emit('media.progress', { document_id, status: 'downloading', loaded: 0 });
+    try {
+      const dl = await ctx.platform.downloadMedia!(media_url, document_id, {
+        maxBytes: MAX_AUDIO_BYTES,
+        signal: opts?.signal,
+        onProgress: (loaded, total) => {
+          const pct = total ? Math.min(99, Math.round((loaded / total) * 100)) : undefined;
+          ctx.events.emit('media.progress', { document_id, status: 'downloading', loaded, ...(total ? { total, pct } : {}) });
+          opts?.onProgress?.(loaded, total);
+        },
+      });
+      const t = now();
+      await ctx.db.run('UPDATE documents SET media_path = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [dl.path, t, document_id]);
+      if (ctx.platform.pruneMediaCache) {
+        const protectedPaths = [...new Set([...(await favoriteMediaPaths(ctx.db)), dl.path])];
+        const { removed_paths } = await ctx.platform.pruneMediaCache(DEFAULT_CACHE_LIMIT, { protectedPaths });
+        for (const rp of removed_paths) {
+          if (rp !== dl.path) await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE media_path = ?', [t, rp]);
+        }
+      }
+      ctx.events.emit('media.progress', { document_id, status: 'done', media_path: dl.path });
+      ctx.events.emit('data.changed', { table: 'documents', ids: [document_id] });
+      ctx.events.emit('data.changed', { table: 'feed_items' });
+      return dl.path;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      ctx.events.emit('media.progress', { document_id, status: 'error', error: message });
+      throw err;
+    }
+  })().finally(() => {
+    if (activeDownloads.get(document_id) === task) activeDownloads.delete(document_id);
   });
+
+  activeDownloads.set(document_id, task);
+  return task;
 }
 
 /** 后台拉取 Podcasting 2.0 官方 JSON 章节 */
@@ -465,7 +502,9 @@ function scheduleFetchChapters(ctx: Ctx, document_id: string, chapters_url: stri
 export async function annotateSection(db: Database, ctx: Ctx, section_id: string, opts: { document_id: string; bumpEncounters?: boolean }): Promise<{ counts: { total: number; new: number; learning: number }; rare: number }> {
   const sentences = await listSentences(db, section_id);
   const texts = sentences.map(s => s.text);
-  const phrases = (await db.all<{ text: string }>("SELECT text FROM terms WHERE kind = 'phrase' AND deleted_at IS NULL")).map(r => r.text);
+  const phraseRows = await db.all<{ id: string; text: string }>("SELECT id, text FROM terms WHERE kind = 'phrase' AND deleted_at IS NULL");
+  const phraseIdByText = new Map(phraseRows.map(r => [r.text, r.id]));
+  const phrases = phraseRows.map(r => r.text);
   let known = new Map<string, TermRow>();
   const res = await annotateSentences({
     sentences: texts, dict: ctx.dict, phrases, ignoreProperNouns: true,
@@ -480,6 +519,15 @@ export async function annotateSection(db: Database, ctx: Ctx, section_id: string
   const t = now();
   await db.transaction(async tx => {
     const encounters = new Map<string, number>();
+    const forms = new Map<string, { term_id: string; form: string; n: number }>();
+    const primaryCache = new Map<string, boolean>();
+    const hasPrimary = async (term_id: string) => {
+      const hit = primaryCache.get(term_id);
+      if (hit !== undefined) return hit;
+      const v = await hasPrimaryContext(tx, term_id);
+      primaryCache.set(term_id, v);
+      return v;
+    };
     for (let i = 0; i < sentences.length; i++) {
       const s = sentences[i]!; const a = res.sentences[i]!;
       const tokens: Token[] = a.tokens.map(tk => ({ t: tk.t, l: tk.l, s: tk.s, e: tk.e }));
@@ -489,18 +537,35 @@ export async function annotateSection(db: Database, ctx: Ctx, section_id: string
         const row = known.get(tk.l); if (!row || tk.status === undefined) continue;
         if (bump) {
           encounters.set(row.id, (encounters.get(row.id) ?? 0) + 1);
-          await upsertForm(tx, row.id, tk.t.toLowerCase(), t);
+          const form = tk.t.toLowerCase();
+          const fk = `${row.id}\0${form}`;
+          const prev = forms.get(fk);
+          if (prev) prev.n++; else forms.set(fk, { term_id: row.id, form, n: 1 });
         }
         if (seen.has(row.id)) continue; seen.add(row.id);
-        if (!(await contextExists(tx, row.id, s.id))) await insertContext(tx, { term_id: row.id, source: 'article', document_id: opts.document_id, sentence_id: s.id, surface: tk.t, is_primary: !(await hasPrimaryContext(tx, row.id)) });
+        if (!(await contextExists(tx, row.id, s.id))) {
+          const isPrimary = !(await hasPrimary(row.id));
+          await insertContext(tx, { term_id: row.id, source: 'article', document_id: opts.document_id, sentence_id: s.id, surface: tk.t, is_primary: isPrimary });
+          if (isPrimary) primaryCache.set(row.id, true);
+        }
       }
     }
-    if (bump) for (const [term_id, n] of encounters) await bumpEncounter(tx, term_id, n, t);
+    if (bump) {
+      for (const [term_id, n] of encounters) await bumpEncounter(tx, term_id, n, t);
+      for (const f of forms.values()) await upsertForm(tx, f.term_id, f.form, t, f.n);
+    }
     for (const ph of res.phrases) {
-      const row = await tx.get<{ id: string }>("SELECT id FROM terms WHERE kind = 'phrase' AND text = ? AND deleted_at IS NULL", [ph.text]);
-      if (!row) continue;
-      for (const si of ph.sentence_idx) { const s = sentences[si]!; if (!(await contextExists(tx, row.id, s.id))) await insertContext(tx, { term_id: row.id, source: 'article', document_id: opts.document_id, sentence_id: s.id, is_primary: !(await hasPrimaryContext(tx, row.id)) }); }
-      if (bump) await bumpEncounter(tx, row.id, ph.sentence_idx.length, t);
+      const termId = phraseIdByText.get(ph.text);
+      if (!termId) continue;
+      for (const si of ph.sentence_idx) {
+        const s = sentences[si]!;
+        if (!(await contextExists(tx, termId, s.id))) {
+          const isPrimary = !(await hasPrimary(termId));
+          await insertContext(tx, { term_id: termId, source: 'article', document_id: opts.document_id, sentence_id: s.id, is_primary: isPrimary });
+          if (isPrimary) primaryCache.set(termId, true);
+        }
+      }
+      if (bump) await bumpEncounter(tx, termId, ph.sentence_idx.length, t);
     }
     await tx.run('UPDATE sections SET status = ?, tokenizer_version = ?, updated_at = ? WHERE id = ?', ['ready', TOKENIZER_VERSION, t, section_id]);
   });
@@ -549,26 +614,42 @@ async function annotateDocument(job: ImportRun | undefined, ctx: Ctx, document_i
   return { level };
 }
 
-async function markDeferred(db: Database, document_id: string) {
+async function markDeferred(db: Database, document_id: string, force = false) {
   const t = now();
-  await db.run("UPDATE documents SET ai_status = 'deferred', updated_at = ? WHERE id = ? AND ai_status IN ('none', 'running')", [t, document_id]);
-  await db.run("UPDATE sections SET ai_status = 'deferred', updated_at = ? WHERE document_id = ? AND ai_status IN ('none', 'running')", [t, document_id]);
+  const cond = force ? "ai_status != 'deferred'" : "ai_status IN ('none', 'running')";
+  await db.run(`UPDATE documents SET ai_status = 'deferred', updated_at = ? WHERE id = ? AND ${cond}`, [t, document_id]);
+  await db.run(`UPDATE sections SET ai_status = 'deferred', updated_at = ? WHERE document_id = ? AND deleted_at IS NULL AND ${cond}`, [t, document_id]);
 }
 
-type ImportResult = { summary: string; action: { label: string; route: string }; document_id: string; duplicate: boolean; title: string; level?: string; minutes: number };
+type ImportResult = { summary: string; action: { label: string; route: string }; document_id: string; duplicate: boolean; title: string; level?: string; minutes: number; undo?: Undo };
+
+async function linkPodcastSource(ctx: Ctx, input: ImportInput, document_id: string, urls?: (string | null | undefined)[]) {
+  const linkOpts = { markSeen: input.mark_seen !== false };
+  if (input.source.type === 'podcast_item') {
+    if (await linkImportedItem(ctx.db, input.source.id, document_id, linkOpts)) ctx.events.emit('data.changed', { table: 'feed_items' });
+  } else if (input.source.type === 'podcast_episode') {
+    const list = urls ?? (() => [])();
+    if (list.length && await linkImported(ctx.db, list, document_id, linkOpts)) ctx.events.emit('data.changed', { table: 'feed_items' });
+  }
+}
 
 export async function runImport(job: ImportRun, ctx: Ctx, input: ImportInput): Promise<ImportResult> {
   const r = await importOnce(job, ctx, input);
+  const linkOpts = { markSeen: input.mark_seen !== false };
   if (input.source.type === 'url') {
     const doc = await getDocument(ctx.db, r.document_id);
-    if (await linkImported(ctx.db, [input.source.url, doc?.source_uri], r.document_id)) ctx.events.emit('data.changed', { table: 'feed_items' });
-  } else if (input.source.type === 'podcast_item') {
-    if (await linkImportedItem(ctx.db, input.source.id, r.document_id)) ctx.events.emit('data.changed', { table: 'feed_items' });
-  } else if (input.source.type === 'podcast_episode') {
-    const doc = await getDocument(ctx.db, r.document_id);
-    if (await linkImported(ctx.db, [doc?.source_uri, doc?.media_url], r.document_id)) ctx.events.emit('data.changed', { table: 'feed_items' });
+    if (await linkImported(ctx.db, [input.source.url, doc?.source_uri], r.document_id, linkOpts)) ctx.events.emit('data.changed', { table: 'feed_items' });
+  } else if (input.source.type === 'podcast_item' || input.source.type === 'podcast_episode') {
+    const doc = input.source.type === 'podcast_episode' ? await getDocument(ctx.db, r.document_id) : undefined;
+    await linkPodcastSource(ctx, input, r.document_id, doc ? [doc.source_uri, doc.media_url] : undefined);
   }
   return r;
+}
+
+function fmtDownloadProgress(loaded: number, total?: number): string {
+  return total
+    ? `正在下载音频 ${Math.min(99, Math.round((loaded / total) * 100))}%`
+    : `正在下载音频 ${(loaded / (1 << 20)).toFixed(1)} MB`;
 }
 
 async function importOnce(job: ImportRun, ctx: Ctx, input: ImportInput): Promise<ImportResult> {
@@ -583,44 +664,82 @@ async function importOnce(job: ImportRun, ctx: Ctx, input: ImportInput): Promise
   const saved = await saveStep(job, ctx, fetched, seg, input);
   if (saved.duplicate) {
     const d = (await getDocument(ctx.db, saved.document_id))!;
+    // 先回填订阅条目与文档的关联，确保即使后续音频下载中途失败也能直接重试 ensureMedia
+    if (input.source.type === 'podcast_item' || input.source.type === 'podcast_episode') {
+      await linkPodcastSource(ctx, input, d.id, [d.source_uri, d.media_url]);
+    }
+    if (input.download && d.kind === 'episode' && d.media_url) {
+      job.progress('正在下载音频');
+      await ensureEpisodeMedia(ctx, d.id, { onProgress: (loaded, total) => job.progress(fmtDownloadProgress(loaded, total)), signal: job.signal });
+    }
     const mins = docMinutes(d);
-    return { summary: saved.shelvedNow ? `已放进书架：${d.title}` : Number(d.shelved) ? '这篇已经在书架里' : `可以听读了：${d.title}`, action: { label: '打开', route: `/read/${saved.document_id}` }, document_id: saved.document_id, duplicate: true, title: d.title, level: d.difficulty_cefr ?? undefined, minutes: mins };
+    const summary = input.download ? `已下载：${d.title}` : saved.shelvedNow ? `已放进书架：${d.title}` : Number(d.shelved) ? '这篇已经在书架里' : `可以听读了：${d.title}`;
+    return { summary, action: { label: d.kind === 'episode' ? '开始听读' : '打开', route: `/read/${saved.document_id}` }, document_id: saved.document_id, duplicate: true, title: d.title, level: d.difficulty_cefr ?? undefined, minutes: mins };
   }
   const ann = await annotateDocument(job, ctx, saved.document_id, saved.section_ids);
   const wordCount = isTimedEpisode ? countWords(fetched.markdown) : seg!.word_count;
   const minutes = docMinutes({ kind: fetched.kind ?? 'article', duration_ms: fetched.duration_ms ?? null, word_count: wordCount });
   await ctx.db.run('INSERT INTO learning_events(id, type, payload, created_at) VALUES (?,?,?,?)', [uuidv7(), 'document_imported', j.str({ document_id: saved.document_id, source_type: fetched.source_type, title: fetched.title, word_count: wordCount }), now()]);
+  if (input.source.type === 'podcast_item' || input.source.type === 'podcast_episode') {
+    await linkPodcastSource(ctx, input, saved.document_id, [fetched.source_uri, fetched.media_url]);
+  }
   if (fetched.chapters_url) scheduleFetchChapters(ctx, saved.document_id, fetched.chapters_url);
-  if (fetched.need_silent_cache && fetched.media_url) scheduleSilentCache(ctx, saved.document_id, fetched.media_url);
+  if (input.download && fetched.kind === 'episode' && !fetched.media_path && fetched.media_url) {
+    job.progress('正在下载音频');
+    await ensureEpisodeMedia(ctx, saved.document_id, { onProgress: (loaded, total) => job.progress(fmtDownloadProgress(loaded, total)), signal: job.signal });
+  }
 
   const sample = input.source.type === 'sample' ? getSample(input.source.id) : undefined;
   if (sample) {
     await writeSampleAi(ctx.db, saved.document_id, (await sample.load()).ai);
     ctx.events.emit('data.changed', { table: 'documents', ids: [saved.document_id] });
     ctx.events.emit('data.changed', { table: 'terms' });
-    return { summary: `已放进书架：${fetched.title}`, action: { label: '开始阅读', route: `/read/${saved.document_id}` }, document_id: saved.document_id, duplicate: false, title: fetched.title, level: ann.level, minutes };
+    return { summary: `已放进书架：${fetched.title}`, action: { label: '开始阅读', route: `/read/${saved.document_id}` }, document_id: saved.document_id, duplicate: false, title: fetched.title, level: ann.level, minutes, ...(saved.undo ? { undo: saved.undo } : {}) };
   }
   ctx.events.emit('data.changed', { table: 'documents', ids: [saved.document_id] });
   ctx.events.emit('data.changed', { table: 'terms' });
   const openVerb = fetched.kind === 'episode' ? '可以听读了' : '可以读了';
-  return { summary: input.shelve === false ? `${openVerb}：${fetched.title}` : `已放进书架：${fetched.title}`, action: { label: fetched.kind === 'episode' ? '开始听读' : '开始阅读', route: `/read/${saved.document_id}` }, document_id: saved.document_id, duplicate: false, title: fetched.title, level: ann.level, minutes };
+  const summary = input.download ? `已下载：${fetched.title}` : input.favorite && input.shelve === false ? `已收藏：${fetched.title}` : input.shelve === false ? `${openVerb}：${fetched.title}` : `已放进书架：${fetched.title}`;
+  return { summary, action: { label: fetched.kind === 'episode' ? '开始听读' : '开始阅读', route: `/read/${saved.document_id}` }, document_id: saved.document_id, duplicate: false, title: fetched.title, level: ann.level, minutes, ...(saved.undo ? { undo: saved.undo } : {}) };
 }
 
-/** 确保电台单集音频已缓存在本机（供桌面本地离线 ASR 读取，避开浏览器 CORS 并复用 SSRF 校验） */
-export async function ensureEpisodeMedia(ctx: Ctx, document_id: string): Promise<{ media_path?: string; media_url?: string; duration_ms?: number }> {
+/** 确保电台单集音频已下载到本机（供离线播放与本地离线转写使用；支持 force 强制重新下载并校验磁盘文件存在） */
+export async function ensureEpisodeMedia(
+  ctx: Ctx,
+  document_id: string,
+  opts?: { force?: boolean; onProgress?: (loaded: number, total?: number) => void; signal?: AbortSignal },
+): Promise<{ media_path?: string; media_url?: string; duration_ms?: number }> {
   const doc = await getDocument(ctx.db, document_id);
   if (!doc || doc.deleted_at) throw new TibiError('not_found', '找不到这期单集');
   if (doc.kind !== 'episode') throw new TibiError('invalid_params', '只有电台单集才有音频文件');
   const duration_ms = doc.duration_ms != null ? Number(doc.duration_ms) : undefined;
-  if (doc.media_path) {
-    return { media_path: doc.media_path, ...(doc.media_url ? { media_url: doc.media_url } : {}), ...(duration_ms ? { duration_ms } : {}) };
+  if (!opts?.force && doc.media_path) {
+    const exists = !ctx.platform.mediaExists || await ctx.platform.mediaExists(doc.media_path);
+    if (exists) {
+      ctx.events.emit('media.progress', { document_id: doc.id, status: 'done', media_path: doc.media_path });
+      return { media_path: doc.media_path, ...(doc.media_url ? { media_url: doc.media_url } : {}), ...(duration_ms ? { duration_ms } : {}) };
+    }
+    await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE id = ?', [now(), doc.id]);
+    ctx.events.emit('data.changed', { table: 'documents', ids: [doc.id] });
+    ctx.events.emit('data.changed', { table: 'feed_items' });
   }
   if (!doc.media_url) throw new TibiError('invalid_source', '缺少音频文件');
-  if (!ctx.platform.downloadMedia) {
-    return { media_url: doc.media_url, ...(duration_ms ? { duration_ms } : {}) };
-  }
-  const mediaPath = await cacheEpisodeMedia(ctx, doc.id, doc.media_url);
+  const mediaPath = await cacheEpisodeMedia(ctx, doc.id, doc.media_url, opts);
   return { media_path: mediaPath, media_url: doc.media_url, ...(duration_ms ? { duration_ms } : {}) };
+}
+
+/** 删除单个远程播客单集的本机音频缓存（本地导入的音频不允许删除） */
+export async function removeEpisodeMedia(ctx: Ctx, document_id: string): Promise<{ removed: boolean }> {
+  const doc = await getDocument(ctx.db, document_id);
+  if (!doc || doc.deleted_at) throw new TibiError('not_found', '找不到这期单集');
+  if (doc.kind !== 'episode') throw new TibiError('invalid_params', '只有电台单集才有音频文件');
+  if (!doc.media_url) throw new TibiError('invalid_params', '本地导入的音频无法删除缓存');
+  if (!doc.media_path) return { removed: false };
+  await ctx.platform.removeMedia?.(doc.media_path);
+  await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE id = ?', [now(), doc.id]);
+  ctx.events.emit('data.changed', { table: 'documents', ids: [doc.id] });
+  ctx.events.emit('data.changed', { table: 'feed_items' });
+  return { removed: true };
 }
 
 /** 对已有电台单集事后补跑云端 ASR 转写、写入本地离线转写结果，或导入本地 .vtt / .srt 字幕文件 */
@@ -676,7 +795,7 @@ export async function transcribeEpisode(
   const finalDuration = durationMs ?? (lastEnd > 0 ? lastEnd : null);
   const t = now();
 
-  const sections = await listSections(ctx.db, doc.id);
+  const sections = await listSectionsMeta(ctx.db, doc.id);
   const sectionId = sections[0]?.id;
   if (!sectionId) throw new TibiError('not_found', '缺少章节记录');
 
@@ -703,7 +822,7 @@ export async function transcribeEpisode(
 /** documents.reanalyze：按当前词库重新标注；ai=true 时把 AI 状态置回 deferred */
 export async function runReanalyze(ctx: Ctx, input: { document_id: string; ai?: boolean }) {
   const doc = await getDocument(ctx.db, input.document_id); if (!doc || doc.deleted_at) throw new TibiError('not_found', '文章不在了');
-  const sections = await listSections(ctx.db, doc.id);
+  const sections = await listSectionsMeta(ctx.db, doc.id);
   const t = now();
   await ctx.db.transaction(async tx => {
     // 保留用户收藏或写了语境义的句子；其余由重新标注重建，并把全部章节置回 pending（书的后几章打开时懒重标）
@@ -711,7 +830,7 @@ export async function runReanalyze(ctx: Ctx, input: { document_id: string; ai?: 
     await tx.run("UPDATE sections SET status = 'pending', updated_at = ? WHERE document_id = ? AND deleted_at IS NULL", [t, doc.id]);
   });
   const ann = await annotateDocument(undefined, ctx, doc.id, sections.map(s => s.id), { bumpEncounters: false });
-  if (input.ai) await markDeferred(ctx.db, doc.id);
+  if (input.ai) await markDeferred(ctx.db, doc.id, true);
   ctx.events.emit('data.changed', { table: 'documents', ids: [doc.id] });
   return { document_id: doc.id, level: ann.level };
 }

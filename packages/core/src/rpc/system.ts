@@ -1,6 +1,7 @@
 import { Type } from '@sinclair/typebox';
 import { j, now } from '../db/driver.js';
 import { backupNow, listBackups } from '../domain/backup.js';
+import { favoriteMediaPaths } from '../domain/documents/repo.js';
 import { method, type MethodMap } from './define.js';
 
 const DEFAULT_MEDIA_CACHE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
@@ -28,18 +29,22 @@ export const systemMethods: MethodMap = {
     return { auto: row ? j.parse<boolean>(row.value, true) !== false : true, dir_supported: !!ctx.platform.backups, items: await listBackups(ctx.platform) };
   }, '备份列表（新的在前）；恢复由壳做：停 Core → 先备份当前库 → 换文件 → 重启'),
   'system.mediaCache': method(Type.Object({}), async (_p, ctx) => {
-    if (!ctx.platform.mediaCacheInfo) return { supported: false, bytes: 0, files: 0, max_bytes: DEFAULT_MEDIA_CACHE_BYTES };
-    const r = await ctx.platform.mediaCacheInfo(DEFAULT_MEDIA_CACHE_BYTES);
-    return { supported: true, ...r };
+    if (!ctx.platform.mediaCacheInfo) return { supported: false, bytes: 0, files: 0, max_bytes: DEFAULT_MEDIA_CACHE_BYTES, favorite_files: 0 };
+    const [r, favPaths] = await Promise.all([ctx.platform.mediaCacheInfo(DEFAULT_MEDIA_CACHE_BYTES), favoriteMediaPaths(ctx.db)]);
+    return { supported: true, ...r, favorite_files: favPaths.length };
   }, '电台音频本地缓存占用统计'),
-  'system.clearMediaCache': method(Type.Object({}), async (_p, ctx) => {
-    if (!ctx.platform.clearMediaCache) return { freed_bytes: 0 };
-    const { freed_bytes, removed_paths } = await ctx.platform.clearMediaCache();
+  'system.clearMediaCache': method(Type.Object({ include_favorites: Type.Optional(Type.Boolean()) }), async (p, ctx) => {
+    if (!ctx.platform.clearMediaCache) return { freed_bytes: 0, kept_files: 0, kept_bytes: 0, removed_paths: [] as string[] };
+    const protectedPaths = p.include_favorites ? undefined : await favoriteMediaPaths(ctx.db);
+    const { freed_bytes, removed_paths, kept_files = 0, kept_bytes = 0 } = await ctx.platform.clearMediaCache(
+      protectedPaths?.length ? { protectedPaths } : undefined,
+    );
     if (removed_paths.length) {
       const t = now();
-      for (const p of removed_paths) await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE media_path = ?', [t, p]);
+      for (const path of removed_paths) await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE media_path = ?', [t, path]);
       ctx.events.emit('data.changed', { table: 'documents' });
+      ctx.events.emit('data.changed', { table: 'feed_items' });
     }
-    return { freed_bytes };
-  }, '清空电台音频缓存（仅删本机音频，保留逐字稿与学习记录）'),
+    return { freed_bytes, kept_files, kept_bytes, removed_paths };
+  }, '清空电台音频缓存（默认保留已收藏单集，仅删本机音频，保留逐字稿与学习记录）'),
 };

@@ -5,21 +5,21 @@
 use crate::{lock_or_recover, Allowed};
 use rusqlite::{params_from_iter, types::Value as SqlV, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
 
 /// app 与 dict 独立加锁，避免写事务阻塞只读词典查询
 #[derive(Default)]
 pub struct Dbs {
-    app: Mutex<Option<Connection>>,
-    dict: Mutex<Option<Connection>>,
+    app: Arc<Mutex<Option<Connection>>>,
+    dict: Arc<Mutex<Option<Connection>>>,
 }
 
 impl Dbs {
-    fn slot(&self, name: &str) -> Result<&Mutex<Option<Connection>>, String> {
+    fn slot(&self, name: &str) -> Result<Arc<Mutex<Option<Connection>>>, String> {
         match name {
-            "app" => Ok(&self.app),
-            "dict" => Ok(&self.dict),
+            "app" => Ok(self.app.clone()),
+            "dict" => Ok(self.dict.clone()),
             _ => Err("unknown db".into()),
         }
     }
@@ -48,27 +48,36 @@ fn to_json(v: rusqlite::types::ValueRef) -> Value {
 
 /// 打开（或确认已打开）一个库；返回实际路径。dict 不存在时返回 { path: null }
 #[tauri::command]
-pub fn db_open(app: AppHandle, dbs: State<'_, Dbs>, name: String) -> Result<Value, String> {
+pub async fn db_open(app: AppHandle, dbs: State<'_, Dbs>, name: String) -> Result<Value, String> {
     let slot = dbs.slot(&name)?;
-    let mut guard = lock_or_recover(slot);
-    let path = match name.as_str() {
-        "app" => {
-            let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            dir.join("app.db")
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = lock_or_recover(&slot);
+        let path = match name.as_str() {
+            "app" => {
+                let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                dir.join("app.db")
+            }
+            "dict" => match dict_path(&app) {
+                Some(p) => p,
+                None => return Ok(json!({ "path": null })),
+            },
+            _ => return Err("unknown db".into()),
+        };
+        if guard.is_none() {
+            let conn = if name == "dict" {
+                Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            } else {
+                Connection::open(&path)
+            }
+            .map_err(|e| e.to_string())?;
+            conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+            *guard = Some(conn);
         }
-        "dict" => match dict_path(&app) {
-            Some(p) => p,
-            None => return Ok(json!({ "path": null })),
-        },
-        _ => return Err("unknown db".into()),
-    };
-    if guard.is_none() {
-        let conn = if name == "dict" { Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) } else { Connection::open(&path) }.map_err(|e| e.to_string())?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
-        *guard = Some(conn);
-    }
-    Ok(json!({ "path": path.to_string_lossy() }))
+        Ok(json!({ "path": path.to_string_lossy() }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 随包的词典在哪：桌面 / iOS 是资源目录里的文件；Android 在 APK 的 assets 里，要先拷出来
@@ -127,17 +136,25 @@ mod android_dict {
     }
 }
 
-fn with<T>(dbs: &State<'_, Dbs>, name: &str, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
+async fn with_db<T: Send + 'static>(
+    dbs: &State<'_, Dbs>,
+    name: &str,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+) -> Result<T, String> {
     let slot = dbs.slot(name)?;
-    let guard = lock_or_recover(slot);
-    let conn = guard.as_ref().ok_or("db not open")?;
-    f(conn).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = lock_or_recover(&slot);
+        let conn = guard.as_ref().ok_or("db not open")?;
+        f(conn).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn db_exec(dbs: State<'_, Dbs>, name: String, sql: String) -> Result<(), String> {
+pub async fn db_exec(dbs: State<'_, Dbs>, name: String, sql: String) -> Result<(), String> {
     // 逐条执行并读完返回的行（PRAGMA journal_mode 之类会返回一行，execute_batch 会当成错误）
-    with(&dbs, &name, |c| {
+    with_db(&dbs, &name, move |c| {
         let mut batch = rusqlite::Batch::new(c, &sql);
         while let Some(mut st) = batch.next()? {
             let mut rows = st.raw_query();
@@ -145,12 +162,13 @@ pub fn db_exec(dbs: State<'_, Dbs>, name: String, sql: String) -> Result<(), Str
         }
         Ok(())
     })
+    .await
 }
 
 #[tauri::command]
-pub fn db_run(dbs: State<'_, Dbs>, name: String, sql: String, params: Option<Vec<Value>>) -> Result<Value, String> {
+pub async fn db_run(dbs: State<'_, Dbs>, name: String, sql: String, params: Option<Vec<Value>>) -> Result<Value, String> {
     let ps: Vec<SqlV> = params.unwrap_or_default().iter().map(to_sql).collect();
-    with(&dbs, &name, |c| {
+    with_db(&dbs, &name, move |c| {
         let mut st = c.prepare(&sql)?;
         if st.column_count() > 0 {
             // 有返回行的语句（如 PRAGMA journal_mode）：读完丢掉
@@ -162,12 +180,13 @@ pub fn db_run(dbs: State<'_, Dbs>, name: String, sql: String, params: Option<Vec
             Ok(json!({ "changes": n }))
         }
     })
+    .await
 }
 
 #[tauri::command]
-pub fn db_all(dbs: State<'_, Dbs>, name: String, sql: String, params: Option<Vec<Value>>) -> Result<Vec<Map<String, Value>>, String> {
+pub async fn db_all(dbs: State<'_, Dbs>, name: String, sql: String, params: Option<Vec<Value>>) -> Result<Vec<Map<String, Value>>, String> {
     let ps: Vec<SqlV> = params.unwrap_or_default().iter().map(to_sql).collect();
-    with(&dbs, &name, |c| {
+    with_db(&dbs, &name, move |c| {
         let mut st = c.prepare(&sql)?;
         let cols: Vec<String> = st.column_names().into_iter().map(String::from).collect();
         let mut out = Vec::new();
@@ -181,54 +200,74 @@ pub fn db_all(dbs: State<'_, Dbs>, name: String, sql: String, params: Option<Vec
         }
         Ok(out)
     })
+    .await
 }
 
 /// 手机上 Core 自己取 API Key（桌面上是 Core 进程经 stdio 向壳要，界面拿不到）
 #[tauri::command]
 pub async fn keyring_get(r#ref: String) -> Result<Value, String> {
-    Ok(json!({ "secret": crate::keys::get(&r#ref).ok().flatten() }))
+    let secret = tauri::async_runtime::spawn_blocking(move || match crate::keys::get(&r#ref) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("读取密钥 {} 失败：{e}", r#ref);
+            None
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(json!({ "secret": secret }))
 }
 
 /// 存文档图片（EPUB 插图，Platform.saveAsset）：app_data_dir/assets/<key>/<name>，界面经 asset 协议读（范围 $APPDATA/assets/**）
 #[tauri::command]
-pub fn asset_write(app: AppHandle, key: String, name: String, data: String) -> Result<Value, String> {
+pub async fn asset_write(app: AppHandle, key: String, name: String, data: String) -> Result<Value, String> {
     if !valid_asset_key(&key) || !valid_asset_name(&name) {
         return Err("bad asset key or name".into());
     }
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?.join("assets");
     let rel = format!("{key}/{name}");
-    crate::sync_fs::write_under_root(&root, &rel, &data)?;
-    Ok(json!({ "uri": format!("asset:{rel}") }))
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::sync_fs::write_under_root(&root, &rel, &data)?;
+        Ok(json!({ "uri": format!("asset:{rel}") }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// assets/ 下的图片目录和最后改动时间（毫秒）：启动时 Core 清掉没有文档再用的（pruneAssets）
 #[tauri::command]
-pub fn asset_list(app: AppHandle) -> Result<Value, String> {
+pub async fn asset_list(app: AppHandle) -> Result<Value, String> {
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?.join("assets");
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&root) {
-        for e in rd.flatten() {
-            let key = e.file_name().to_string_lossy().into_owned();
-            if !valid_asset_key(&key) { continue; }
-            let Ok(meta) = e.metadata() else { continue };
-            if !meta.is_dir() { continue; }
-            let ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
-            out.push(json!({ "key": key, "modified_at": ms }));
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for e in rd.flatten() {
+                let key = e.file_name().to_string_lossy().into_owned();
+                if !valid_asset_key(&key) { continue; }
+                let Ok(meta) = e.metadata() else { continue };
+                if !meta.is_dir() { continue; }
+                let ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+                out.push(json!({ "key": key, "modified_at": ms }));
+            }
         }
-    }
-    Ok(json!(out))
+        Ok(json!(out))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 删掉一本书的图片目录
 #[tauri::command]
-pub fn asset_remove(app: AppHandle, key: String) -> Result<(), String> {
+pub async fn asset_remove(app: AppHandle, key: String) -> Result<(), String> {
     if !valid_asset_key(&key) { return Err("bad key".into()); }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("assets").join(&key);
-    match std::fs::remove_dir_all(&dir) {
+    tauri::async_runtime::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.to_string()),
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn valid_asset_key(key: &str) -> bool {
@@ -254,7 +293,7 @@ fn decode_file_uri(raw: &str) -> String {
 
 /// 读用户在系统文件选择里挑的文件（手机导入 EPUB / PDF / Word / 图片）：强制校验 Allowed 白名单
 #[tauri::command]
-pub fn read_file(path: String, allowed: State<'_, Allowed>) -> Result<tauri::ipc::Response, String> {
+pub async fn read_file(path: String, allowed: State<'_, Allowed>) -> Result<tauri::ipc::Response, String> {
     let decoded = decode_file_uri(&path);
     let ok = {
         let guard = lock_or_recover(&allowed.0);
@@ -263,5 +302,11 @@ pub fn read_file(path: String, allowed: State<'_, Allowed>) -> Result<tauri::ipc
     if !ok {
         return Err("permission_denied".into());
     }
-    std::fs::read(&decoded).map(tauri::ipc::Response::new).map_err(|e| format!("读不了这个文件：{e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::read(&decoded)
+            .map(tauri::ipc::Response::new)
+            .map_err(|e| format!("读不了这个文件：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

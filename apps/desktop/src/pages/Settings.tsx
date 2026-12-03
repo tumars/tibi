@@ -16,8 +16,9 @@ import { McpItems } from '../settings/McpItems';
 import { SyncItems } from '../settings/SyncItems';
 import { UpdateItems } from '../settings/UpdateItems';
 import { useHasUpdateIndicator } from '../components/UpdateBanner';
+import { openExternalLink } from '../lib/external';
 import { isAppStore } from '../lib/update';
-import { AuthorItems, DonateItems, openLink } from '../settings/AuthorItems';
+import { AuthorItems, DonateItems } from '../settings/AuthorItems';
 import { FeedbackItems } from '../settings/FeedbackItems';
 import { AnalyticsItem } from '../settings/AnalyticsItem';
 import { useSettingsSearch } from '../settings/search';
@@ -197,7 +198,7 @@ export function Settings() {
           <section className="ssec" id="s-about"><h2>{tl('关于')}</h2><div className="about-art"><Mascot id="about" /></div><div className="group">
             <SettingItem title={`Tibi ${status?.version ?? ''}`.trim()} status={tl('MIT 开源协议 · 本地优先')} />
             {!isWeb() && <UpdateItems />}
-            {isAppStore && <SettingItem title={tl('隐私政策')} control={<a className="btn sm" href="https://github.com/tumars/tibi/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer" onClick={e => void openLink(e)}>{tl('查看隐私政策')}</a>} />}
+            {isAppStore && <SettingItem title={tl('隐私政策')} control={<a className="btn sm" href="https://github.com/tumars/tibi/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer" onClick={e => void openExternalLink(e)}>{tl('查看隐私政策')}</a>} />}
             <FeedbackItems />
             <SettingItem title={tl('致谢')} status="ECDICT · Open English WordNet · Word Atlas · FSRS · pi · Tauri · Charis SIL" />
           </div>

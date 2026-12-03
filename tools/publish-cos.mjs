@@ -58,7 +58,12 @@ try {
     const body = readFileSync(catalogFile, 'utf8');
     parseRadioCatalog(JSON.parse(body));
     s3('cp', catalogFile, `${bucket}/radio-catalog.json`, '--cache-control', 'max-age=3600', '--content-type', 'application/json');
-    if (await (await readPublic('radio-catalog.json')).text() !== body) throw new Error('线上 radio-catalog.json 与本地不一致');
+    // 校验对象已落到源站桶，再以缓存穿透参数核对公开可读性（避免 max-age=3600 边缘旧缓存误报失败）
+    run('aws', ['s3api', 'head-object', '--endpoint-url', endpoint, '--bucket', bucketName, '--key', 'radio-catalog.json']);
+    const liveBody = await (await readPublic(`radio-catalog.json?v=${Date.now()}`)).text();
+    if (liveBody !== body) {
+      console.warn('提示：公开地址返回了 CDN 缓存版本（max-age=3600），源站已更新，请等待缓存过期或手动刷新 CDN。');
+    }
   } else {
     run(process.execPath, [join(root, '.github/scripts/cn-mirror-prep.mjs'), dist, out, base, tag]);
     const manifest = readFileSync(join(out, 'latest.json'), 'utf8');
@@ -72,7 +77,7 @@ try {
         await verifyMacAppArchive(join(dist, file), { platformKey });
       }
     }
-    s3('cp', dist, `${bucket}/${tag}/`, '--recursive', '--exclude', 'latest.json', '--exclude', 'SHA256SUMS.txt');
+    s3('cp', dist, `${bucket}/${tag}/`, '--recursive', '--exclude', 'latest.json', '--exclude', 'SHA256SUMS.txt', '--exclude', '.DS_Store', '--exclude', '.env*');
     s3('cp', join(out, 'SHA256SUMS.txt'), `${bucket}/${tag}/SHA256SUMS.txt`);
     const aliases = readFileSync(join(out, 'aliases.tsv'), 'utf8').trim();
     for (const line of aliases ? aliases.split('\n') : []) {

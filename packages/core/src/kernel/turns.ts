@@ -44,7 +44,8 @@ export class Turns {
       id: o.id, conversation_id: o.conversation_id, signal: ctrl.signal, tainted: !!o.tainted, seen: [],
       markTainted() { if (!run.tainted) { run.tainted = true; o.onTaint?.(); } },
       approve: req => {
-        const entry = self.active.get(o.id)!;
+        const entry = self.active.get(o.id);
+        if (!entry) return Promise.reject(new TibiError('busy', '这一轮已经结束了'));
         const asked = entry.chain.then(() => self.ask(run, req, o.client));
         entry.chain = asked.catch(() => undefined);
         return asked;
@@ -105,15 +106,17 @@ export class Turns {
 
   async decide(id: string, decision: ApprovalDecision['decision'], edited?: Record<string, unknown>, always?: boolean) {
     const p = this.pending.get(id);
-    if (!p) throw new TibiError('conflict', '这个操作已经不用确认了');
-    const a = p.approval;
-    if (always && decision === 'allow' && !a.untrusted && !a.always_ask) {
-      await this.db.run('INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', [autoRuleKey(a.skill_id, a.tool), 'true', now()]);
-    }
-    if (!this.pending.delete(id)) return;
+    if (!p || !this.pending.delete(id)) throw new TibiError('conflict', '这个操作已经不用确认了');
     p.cleanup();
-    this.events.emit('approval.resolved', { id, decision });
-    p.resolve({ decision, edited });
+    const a = p.approval;
+    try {
+      if (always && decision === 'allow' && !a.untrusted && !a.always_ask) {
+        await this.db.run('INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', [autoRuleKey(a.skill_id, a.tool), 'true', now()]);
+      }
+    } finally {
+      this.events.emit('approval.resolved', { id, decision });
+      p.resolve({ decision, edited });
+    }
   }
 
   private drop(id: string) {

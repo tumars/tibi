@@ -39,15 +39,23 @@ export async function scheduleMobile(time: ReminderTime, due: number) {
 
 /** 电脑：开着时每分钟检查一次；返回停止函数 */
 export function startDesktopReminder(get: () => { time: ReminderTime; due: number }): () => void {
+  if (!isTauri()) return () => undefined;
+  let checking = false;
   const tick = async () => {
+    if (checking) return;
     const { time, due } = get(); if (time === 'off') return;
     const now = new Date(); const today = now.toDateString();
     let last = ''; try { last = localStorage.getItem(LAST) ?? ''; } catch { /* */ }
     if (now.getHours() !== REMINDER_HOURS[time] || last === today) return;
-    try { localStorage.setItem(LAST, today); } catch { /* */ }
-    if (!(await permitted())) return;
-    const n = await import('@tauri-apps/plugin-notification');
-    n.sendNotification({ title: 'Tibi', body: reminderBody(due) });
+    checking = true;
+    try {
+      if (!(await permitted())) return;
+      try { localStorage.setItem(LAST, today); } catch { /* */ }
+      const n = await import('@tauri-apps/plugin-notification');
+      n.sendNotification({ title: 'Tibi', body: reminderBody(due) });
+    } finally {
+      checking = false;
+    }
   };
   const h = setInterval(() => void tick(), 60_000); void tick();
   return () => clearInterval(h);

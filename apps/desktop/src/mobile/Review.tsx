@@ -44,7 +44,10 @@ function Session({ onExit }: { onExit: () => void }) {
   const { session, err, phase, setPhase, typed, setTyped, hints, setHints, done, item } = r;
   const { playing, toggle: togglePlay } = usePlayback(!item ? '' : item.intro ? item.term.display : item.context.sentence);
   const close = async () => { await r.pause(); onExit(); };
-  const answer = async (a: Parameters<typeof r.answer>[0]) => { await r.answer(a); };
+  const answer = async (a: Parameters<typeof r.answer>[0]) => {
+    const out = await r.answer(a);
+    if (out) vibrate(out.correct ? 12 : [12, 60, 12]);
+  };
   if (err) return <div className="screen" id="s-review"><div className="topgap" /><Empty image="error-generic" title={tl('复习还没准备好')} text={err} action={<button className="btn sm" onClick={() => void r.load()}>{tl('重试')}</button>} /></div>;
   if (!session) return <div className="screen" id="s-review" />;
   if (done || !item) {
@@ -66,7 +69,6 @@ function Session({ onExit }: { onExit: () => void }) {
   const sent = item.card_type === 'cloze' && phase.kind === 'ask' ? <>{sp.before}<input autoFocus value={typed} onChange={e => setTyped(e.target.value)} placeholder={hints ? ans.slice(0, hints) : undefined} aria-label={tl('填空')} autoCapitalize="off" autoCorrect="off" onKeyDown={e => { if (e.key === 'Enter' && !isImeKey(e.nativeEvent)) void answer({ typed }); }} />{sp.after}</>
     : item.card_type === 'cloze' && phase.kind === 'answered' ? <>{sp.before}{res?.correct ? <span className="fix">{sp.mid || ans}</span> : <><span className="bad">{phase.typed || '—'}</span> <span className="fix">{sp.mid || ans}</span></>}{sp.after}</>
     : <>{sp.before}<mark>{sp.mid || ans}</mark>{sp.after}</>;
-  const onAnswered = (ok: boolean) => vibrate(ok ? 12 : [12, 60, 12]);
   return (
     <div className="screen" id="s-review">
       <div className="rvhead"><button className="x" aria-label={tl('稍后继续')} onClick={() => void close()}><X size={20} /></button>
@@ -106,7 +108,7 @@ function Session({ onExit }: { onExit: () => void }) {
         {res && <>
           {res.rating && <div className="gline"><span className={`gtag r${res.rating}`}>{RATING[res.rating]}</span><span>{res.reason}{res.next ? ` · ${res.next.label}` : ''}</span></div>}
           {res.auto && <div className="rates">{([1, 2, 3, 4] as Rating[]).map(n => <button key={n} className={`r${n}${res.rating === n ? ' sug' : ''}`} onClick={() => void r.override(n)}>{RATING[n]}</button>)}</div>}
-          <button className="btn pri full" onClick={() => { onAnswered(res.correct); void r.next(); }}>{tl('继续')}</button>
+          <button className="btn pri full" onClick={() => void r.next()}>{tl('继续')}</button>
         </>}
       </div>
     </div>

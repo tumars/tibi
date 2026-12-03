@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react';
 import { useState } from 'react';
 import { tl } from '../lib/i18n';
 import { ASR_PRESETS, PRESETS } from '../lib/providers';
-import { openLink } from '../settings/AuthorItems';
+import { openExternalLink } from '../lib/external';
 
 export type GuideKind = 'deepseek' | 'siliconflow' | 'siliconflow_asr' | 'groq_whisper' | 'openai_whisper' | 'deepgram';
 
@@ -26,11 +26,11 @@ export function KeyGuide({ kind, defaultOpen = false, compact = false }: { kind:
         </button>
         <div className="kguide-links">
           {info.registerUrl && info.registerLabel && (
-            <a className="linkbtn" href={info.registerUrl} target="_blank" rel="noopener noreferrer" onClick={e => void openLink(e)}>
+            <a className="linkbtn" href={info.registerUrl} target="_blank" rel="noopener noreferrer" onClick={e => void openExternalLink(e)}>
               {info.registerLabel}<ExternalLink size={11} />
             </a>
           )}
-          <a className="linkbtn" href={info.keyUrl} target="_blank" rel="noopener noreferrer" onClick={e => void openLink(e)}>
+          <a className="linkbtn" href={info.keyUrl} target="_blank" rel="noopener noreferrer" onClick={e => void openExternalLink(e)}>
             {info.keyLabel}<ExternalLink size={11} />
           </a>
         </div>

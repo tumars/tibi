@@ -50,14 +50,20 @@ export function MobileApp() {
     const stop = startWidgetSnapshots();
     return () => { document.removeEventListener('visibilitychange', vis); stop(); };
   }, []);
-  // 每日提醒（J8）：交给系统定时，按当前待复习数重排下一条；回到前台再排一次
+  // 每日提醒（J8）：交给系统定时，按当前待复习数重排下一条；仅在设置变更或前后台切换时节流重排，避免复习每答一题都重置系统通知
   useEffect(() => {
-    const plan = () => rpc.call('settings.get', { keys: ['reminder.time'] }).then(r => scheduleMobile((r['reminder.time'] as ReminderTime) ?? 'off', useCore.getState().due), () => undefined);
+    let debounce: ReturnType<typeof setTimeout> | undefined;
+    const plan = () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => {
+        void rpc.call('settings.get', { keys: ['reminder.time'] }).then(r => scheduleMobile((r['reminder.time'] as ReminderTime) ?? 'off', useCore.getState().due), () => undefined);
+      }, 400);
+    };
     const t = setTimeout(plan, 3000);
-    const vis = () => { if (document.visibilityState === 'visible') void plan(); };
+    const vis = () => { plan(); };
     document.addEventListener('visibilitychange', vis);
-    const off = rpc.on('data.changed', d => { if (d.table === 'settings' || d.table === 'cards') void plan(); });
-    return () => { clearTimeout(t); document.removeEventListener('visibilitychange', vis); off(); };
+    const off = rpc.on('data.changed', d => { if (d.table === 'settings') plan(); });
+    return () => { clearTimeout(t); clearTimeout(debounce); document.removeEventListener('visibilitychange', vis); off(); };
   }, []);
   return (
     <div className={`phone${imm ? ' imm' : ''}`} data-tab={tab}>

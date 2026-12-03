@@ -3,7 +3,7 @@
  */
 
 /** Core → 界面事件（06 §4） */
-export type CoreEventName = 'chat.delta' | 'chat.thinking' | 'chat.block' | 'chat.tool' | 'chat.turn' | 'chat.end' | 'import.progress' | 'import.done' | 'approval.requested' | 'approval.resolved' | 'data.changed' | 'sync.update' | 'model.status';
+export type CoreEventName = 'chat.delta' | 'chat.thinking' | 'chat.block' | 'chat.tool' | 'chat.turn' | 'chat.end' | 'import.progress' | 'import.done' | 'media.progress' | 'approval.requested' | 'approval.resolved' | 'data.changed' | 'sync.update' | 'model.status';
 export interface EventSink { emit(event: CoreEventName, data: unknown): void }
 
 export class EventBus implements EventSink {

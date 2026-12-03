@@ -19,6 +19,14 @@ let ocrChain: Promise<unknown> = Promise.resolve();
 let dataDir = '';
 export function setOcrDataDir(dir: string) { dataDir = dir; }
 
+/** 关闭进程时释放常驻 Tesseract worker 与定时句柄 */
+export async function disposeOcr(): Promise<void> {
+  if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+  const w = worker;
+  worker = undefined;
+  if (w) await w.then(x => x.terminate()).catch(() => undefined);
+}
+
 function scheduleWorkerIdleClose() {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
@@ -64,6 +72,7 @@ async function getWorker(): Promise<Worker> {
 function recognize(img: Buffer | string): Promise<{ text: string; confidence: number }> {
   return withWorkerLock(async () => {
     const w = await getWorker();
+    let failed = false;
     try {
       const r = await w.recognize(img);
       // 按行距分段：比这一页最小的行间空白明显大（1.7 倍以上）就另起一段；行尾连字符断词拼回去
@@ -79,8 +88,14 @@ function recognize(img: Buffer | string): Promise<{ text: string; confidence: nu
       });
       if (cur) paras.push(cur);
       return { text: paras.join('\n\n').trim(), confidence: r.data.confidence };
+    } catch (e) {
+      // worker 异常时立刻销毁并失效缓存，避免后续识别持续复用坏掉的 WASM 实例
+      failed = true;
+      worker = undefined;
+      void w.terminate().catch(() => undefined);
+      throw e;
     } finally {
-      scheduleWorkerIdleClose();
+      if (!failed) scheduleWorkerIdleClose();
     }
   });
 }
@@ -106,7 +121,8 @@ export async function ocr(input: { images?: string[]; pdf?: string }, opts: { si
 /* ---------- 扫描版 PDF：逐页取最大的扫描图流式识别 ---------- */
 async function ocrPdfStreaming(path: string, opts: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void }): Promise<{ text: string; pages: number; confidence: number }> {
   const pdfjs = await loadPdfjs();
-  const doc = await pdfjs.getDocument({ data: new Uint8Array(await readFile(path)), isEvalSupported: false, disableFontFace: true, verbosity: 0 }).promise;
+  const rawPdf = await readFile(path);
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(rawPdf.buffer, rawPdf.byteOffset, rawPdf.byteLength), isEvalSupported: false, disableFontFace: true, verbosity: 0 }).promise;
   try {
     const totalPages = Math.min(doc.numPages, MAX_OCR_PAGES);
     const out: string[] = []; let conf = 0; let pages = 0;
@@ -121,7 +137,12 @@ async function ocrPdfStreaming(path: string, opts: { signal?: AbortSignal; onPro
         for (let k = 0; k < ops.fnArray.length; k++) {
           if (ops.fnArray[k] !== pdfjs.OPS.paintImageXObject) continue;
           const name = ops.argsArray[k][0] as string;
-          const img = await new Promise<typeof best>(res => { try { (name.startsWith('g_') ? page.commonObjs : page.objs).get(name, (o: unknown) => res(o as typeof best)); } catch { res(undefined); } });
+          const img = await new Promise<typeof best>(res => {
+            let done = false;
+            const finish = (v: typeof best) => { if (!done) { done = true; clearTimeout(tm); res(v); } };
+            const tm = setTimeout(() => finish(undefined), 10_000);
+            try { (name.startsWith('g_') ? page.commonObjs : page.objs).get(name, (o: unknown) => finish(o as typeof best)); } catch { finish(undefined); }
+          });
           if (img?.data && (!best || img.width * img.height > best.width * best.height)) best = img;
         }
         if (best) png = encodePng(best);
@@ -142,27 +163,41 @@ async function ocrPdfStreaming(path: string, opts: { signal?: AbortSignal; onPro
   }
 }
 
-/** 极简 PNG 编码（灰度 / RGB / RGBA → RGBA 8 位） */
+/** 极简 PNG 编码：按源通道数输出原生灰度(0)/RGB(2)/RGBA(6)，避免灰度与 RGB 扫描页膨胀为 32 位 RGBA */
 const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
 function crc32(buf: Uint8Array) { let c = 0xffffffff; for (const b of buf) c = CRC[(c ^ b) & 0xff]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
 function chunk(type: string, data: Uint8Array) {
-  const out = Buffer.alloc(12 + data.length); out.writeUInt32BE(data.length, 0); out.write(type, 4, 'ascii'); Buffer.from(data).copy(out, 8);
-  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length); return out;
+  const out = Buffer.allocUnsafe(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, 'ascii');
+  out.set(data, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+  return out;
 }
 export function encodePng(img: { width: number; height: number; data: Uint8ClampedArray | Uint8Array; kind: number }): Buffer {
   const { width: w, height: h, data } = img;
   const bpp = data.length === w * h * 4 ? 4 : data.length === w * h * 3 ? 3 : data.length === w * h ? 1 : 0;
-  const raw = new Uint8Array((w * 4 + 1) * h);
-  for (let y = 0; y < h; y++) {
-    raw[y * (w * 4 + 1)] = 0;
-    for (let x = 0; x < w; x++) {
-      const o = y * (w * 4 + 1) + 1 + x * 4;
-      if (bpp === 4) { const s = (y * w + x) * 4; raw[o] = data[s]!; raw[o + 1] = data[s + 1]!; raw[o + 2] = data[s + 2]!; raw[o + 3] = data[s + 3]!; }
-      else if (bpp === 3) { const s = (y * w + x) * 3; raw[o] = data[s]!; raw[o + 1] = data[s + 1]!; raw[o + 2] = data[s + 2]!; raw[o + 3] = 255; }
-      else if (bpp === 1) { const v = data[y * w + x]!; raw[o] = raw[o + 1] = raw[o + 2] = v; raw[o + 3] = 255; }
-      else { const bit = (data[y * Math.ceil(w / 8) + (x >> 3)]! >> (7 - (x & 7))) & 1; const v = bit ? 255 : 0; raw[o] = raw[o + 1] = raw[o + 2] = v; raw[o + 3] = 255; }   // 1 位黑白
+  const outBpp = bpp === 4 ? 4 : bpp === 3 ? 3 : 1;
+  const colorType = outBpp === 4 ? 6 : outBpp === 3 ? 2 : 0;
+  const stride = w * outBpp;
+  const raw = new Uint8Array((stride + 1) * h);
+  if (bpp > 0) {
+    for (let y = 0; y < h; y++) {
+      const dst = y * (stride + 1);
+      raw[dst] = 0;
+      raw.set(data.subarray(y * stride, (y + 1) * stride), dst + 1);
+    }
+  } else {
+    const rowBytes = Math.ceil(w / 8);
+    for (let y = 0; y < h; y++) {
+      const dst = y * (stride + 1);
+      raw[dst] = 0;
+      const srcRow = y * rowBytes;
+      for (let x = 0; x < w; x++) {
+        raw[dst + 1 + x] = ((data[srcRow + (x >> 3)]! >> (7 - (x & 7))) & 1) ? 255 : 0;
+      }
     }
   }
-  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = colorType; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlibSync(raw)), chunk('IEND', new Uint8Array())]);
 }

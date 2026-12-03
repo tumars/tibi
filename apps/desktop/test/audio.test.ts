@@ -77,6 +77,7 @@ function makeEpisode(id: string, ep: Partial<NonNullable<Document['episode']>> =
     ai_status: 'none',
     tags: [],
     shelved: true,
+    is_favorite: false,
     excerpt: '',
     minutes: 5,
     progress: 0,
@@ -84,6 +85,7 @@ function makeEpisode(id: string, ep: Partial<NonNullable<Document['episode']>> =
     sections: [],
     episode: {
       media_url: `https://cdn.example.com/${id}.mp3`,
+      media_path: `media:podcasts/${id}.mp3`,
       duration_ms: 120_000,
       playback_ms: 0,
       ...ep,
@@ -105,6 +107,42 @@ describe('电台全局播放器状态（store/audio）', () => {
     vi.useRealTimers();
   });
 
+  it('未下载的单集（无 media_path）不能播放，也不会回退到远程流地址', async () => {
+    const { useAudio } = await import('../src/store/audio');
+    const undownloaded = makeEpisode('ep-remote', { media_path: undefined, playback_ms: 10_000 });
+    useAudio.getState().loadEpisode(undownloaded, [
+      { id: 's1', paragraph_idx: 0, block_type: 'prose', idx: 0, text: 'Hello.', start_ms: 0, end_ms: 2000, tokens: [] },
+    ]);
+
+    expect(useAudio.getState().downloaded).toBe(false);
+    expect(useAudio.getState().src).toBeUndefined();
+    expect(useAudio.getState().error).toBeUndefined();
+    expect(fake.src).toBe('');
+
+    // 所有播放 / 跳转动作均被拦截
+    useAudio.getState().play();
+    useAudio.getState().toggle();
+    useAudio.getState().seek(30_000);
+    useAudio.getState().skip(5000);
+    useAudio.getState().playSentence('s1', true);
+    useAudio.getState().jumpSentence(1);
+    useAudio.getState().replaySentence();
+    expect(fake.playCalls).toBe(0);
+    expect(fake.src).toBe('');
+    expect(useAudio.getState().playing).toBe(false);
+    expect(useAudio.getState().currentMs).toBe(10_000);
+
+    // 下载完成后刷新 doc（带上 media_path）立即解锁可播放
+    useAudio.getState().loadEpisode(makeEpisode('ep-remote', { media_path: 'media:podcasts/ep-remote.mp3', playback_ms: 10_000 }));
+    expect(useAudio.getState().downloaded).toBe(true);
+    expect(useAudio.getState().src).toBe('asset://localhost/podcasts/ep-remote.mp3');
+    expect(fake.src).toBe('asset://localhost/podcasts/ep-remote.mp3');
+    fake.finishMetadata(120);
+    useAudio.getState().play();
+    expect(fake.playCalls).toBe(1);
+    expect(useAudio.getState().playing).toBe(true);
+  });
+
   it('metadata 就绪前的 seek 会排队应用，切集不会残留上一集的监听器', async () => {
     const { useAudio } = await import('../src/store/audio');
     useAudio.getState().loadEpisode(makeEpisode('ep1', { playback_ms: 45_000 }));
@@ -120,15 +158,14 @@ describe('电台全局播放器状态（store/audio）', () => {
     expect(useAudio.getState().currentMs).toBe(30_000);
   });
 
-  it('本地缓存音频报错后自动回退远程流、保留进度与播放状态，且不会在 doc 刷新时弹回损坏源', async () => {
+  it('本地音频报错后不回退远程流，标记失效并阻止播放，重新下载后恢复可播', async () => {
     const { useAudio } = await import('../src/store/audio');
-    const doc = makeEpisode('ep-fallback', {
+    const doc = makeEpisode('ep-broken', {
       media_path: 'media:podcasts/broken.mp3',
       media_url: 'https://cdn.example.com/fallback.mp3',
       playback_ms: 20_000,
     });
     useAudio.getState().loadEpisode(doc);
-    useAudio.getState().setRate(1.25);
     fake.finishMetadata(120);
     useAudio.getState().play();
     expect(useAudio.getState().playing).toBe(true);
@@ -136,28 +173,46 @@ describe('电台全局播放器状态（store/audio）', () => {
 
     // 本地 asset:// 触发 error
     fake.emit('error');
-    expect(useAudio.getState().src).toBe('https://cdn.example.com/fallback.mp3');
-    expect(fake.src).toBe('https://cdn.example.com/fallback.mp3');
+    expect(useAudio.getState().downloaded).toBe(false);
+    expect(useAudio.getState().localBroken).toBe(true);
+    expect(useAudio.getState().src).toBeUndefined();
+    expect(fake.src).toBe('');
+    expect(useAudio.getState().playing).toBe(false);
 
-    // 远程流加载完成：自动恢复到 20s、保持 1.25x 倍速并继续播放
-    fake.finishMetadata(120);
-    expect(fake.currentTime).toBe(20);
-    expect(fake.playbackRate).toBe(1.25);
-    expect(fake.defaultPlaybackRate).toBe(1.25);
-    expect(fake.paused).toBe(false);
-
-    // 即使后续 doc 刷新仍带有 media_path，也不能切回已经失败的本地源
-    useAudio.getState().pause();
+    // 即使 doc 仍带旧的 media_path，也保持失效态、不允许再播或回退远程流
     useAudio.getState().loadEpisode(doc);
-    expect(useAudio.getState().src).toBe('https://cdn.example.com/fallback.mp3');
-    expect(fake.src).toBe('https://cdn.example.com/fallback.mp3');
+    expect(useAudio.getState().downloaded).toBe(false);
+    expect(useAudio.getState().localBroken).toBe(true);
+    useAudio.getState().play();
+    expect(fake.playCalls).toBe(1);
+
+    // 重新下载成功后解除失效标记，恢复本地可播放
+    useAudio.getState().clearLocalBroken('media:podcasts/broken.mp3');
+    useAudio.getState().loadEpisode(doc);
+    expect(useAudio.getState().downloaded).toBe(true);
+    expect(useAudio.getState().localBroken).toBe(false);
+    expect(useAudio.getState().src).toBe('asset://localhost/podcasts/broken.mp3');
   });
 
-  it('查词暂停期间（含句间停顿中）不会被后台缓存切换打断，且停顿定时器不会偷跑续播', async () => {
+  it('已播放单集的本地音频被删除后立即停止播放并锁回未下载状态', async () => {
+    const { useAudio } = await import('../src/store/audio');
+    useAudio.getState().loadEpisode(makeEpisode('ep-del'));
+    fake.finishMetadata(60);
+    useAudio.getState().play();
+    expect(useAudio.getState().playing).toBe(true);
+
+    useAudio.getState().loadEpisode(makeEpisode('ep-del', { media_path: undefined }));
+    expect(useAudio.getState().downloaded).toBe(false);
+    expect(useAudio.getState().playing).toBe(false);
+    expect(useAudio.getState().src).toBeUndefined();
+    expect(fake.src).toBe('');
+  });
+
+  it('查词暂停期间（含句间停顿中）取消停顿定时器，关词卡后恢复播放', async () => {
     vi.useFakeTimers();
     const { useAudio } = await import('../src/store/audio');
-    const docRemote = makeEpisode('ep-lookup', { media_url: 'https://cdn.example.com/a.mp3' });
-    useAudio.getState().loadEpisode(docRemote, [
+    const docLocal = makeEpisode('ep-lookup');
+    useAudio.getState().loadEpisode(docLocal, [
       { id: 's1', paragraph_idx: 0, block_type: 'prose', idx: 0, text: 'First.', start_ms: 0, end_ms: 2000, tokens: [] },
       { id: 's2', paragraph_idx: 0, block_type: 'prose', idx: 1, text: 'Second.', start_ms: 2100, end_ms: 4000, tokens: [] },
     ]);
@@ -175,14 +230,6 @@ describe('电台全局播放器状态（store/audio）', () => {
     // 在句间停顿期间点词查词
     useAudio.getState().pauseForLookup();
 
-    // 后台静默缓存此时恰好完成并刷新 doc（带上了 media_path）
-    useAudio.getState().loadEpisode(makeEpisode('ep-lookup', {
-      media_path: 'media:podcasts/ep-lookup.mp3',
-      media_url: 'https://cdn.example.com/a.mp3',
-    }));
-    // 查词暂停期间不应抢切 src
-    expect(fake.src).toBe('https://cdn.example.com/a.mp3');
-
     // 推进 3 秒，句间停顿定时器已被取消，不能擅自续播
     vi.advanceTimersByTime(3000);
     expect(fake.paused).toBe(true);
@@ -199,26 +246,10 @@ describe('电台全局播放器状态（store/audio）', () => {
 
     useAudio.getState().close();
     expect(fake.src).toBe('');
+    expect(useAudio.getState().downloaded).toBe(false);
     expect(fake.loadCalls).toBe(beforeLoad + 1);
 
     fake.emit('error');
     expect(useAudio.getState().error).toBeUndefined();
-  });
-
-  it('同集重新完成本地缓存下载时解除之前的本地失败标记', async () => {
-    const { useAudio } = await import('../src/store/audio');
-    const broken = makeEpisode('ep-recache', {
-      media_path: 'media:podcasts/recache.mp3',
-      media_url: 'https://cdn.example.com/recache.mp3',
-    });
-    useAudio.getState().loadEpisode(broken);
-    fake.finishMetadata(60);
-    fake.emit('error');
-    expect(useAudio.getState().src).toBe('https://cdn.example.com/recache.mp3');
-
-    // 先清理失效本地路径，再重新完成本地下载
-    useAudio.getState().loadEpisode(makeEpisode('ep-recache', { media_url: 'https://cdn.example.com/recache.mp3' }));
-    useAudio.getState().loadEpisode(broken);
-    expect(useAudio.getState().src).toBe('asset://localhost/podcasts/recache.mp3');
   });
 });

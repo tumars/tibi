@@ -12,8 +12,11 @@ export const UNDO_TTL_MS = 10 * 60 * 1000;
 
 const undoers = new Map<string, (payload: any, ctx: Ctx) => Promise<void>>();
 
-/** 注册某个工具的撤销函数（在模块加载时调用） */
-export function registerUndo<T>(tool: string, fn: (payload: T, ctx: Ctx) => Promise<void>) { undoers.set(tool, fn); }
+/** 注册某个工具的撤销函数（在模块加载时调用；重复注册直接抛错避免静默覆盖） */
+export function registerUndo<T>(tool: string, fn: (payload: T, ctx: Ctx) => Promise<void>) {
+  if (undoers.has(tool)) throw new Error(`撤销函数重复注册：${tool}`);
+  undoers.set(tool, fn);
+}
 
 export interface AuditInput { tool: string; args: unknown; undo_payload: unknown; approval?: 'auto' | 'approved' | 'edited' | 'rejected'; idempotency_key?: string }
 

@@ -6,7 +6,7 @@ import { uuidv7 } from '../../ids.js';
 import { recordUndo, registerUndo } from '../shared/undo.js';
 import { getTermsByTexts } from '../terms/repo.js';
 import { shortGloss } from '../terms/views.js';
-import { getSection, listSentences, getDocument, listSections } from './repo.js';
+import { getSection, listSentences, getDocument, listSectionsMeta } from './repo.js';
 import { splitBlocks } from '../text/segment.js';
 import { translationState } from './analyze.js';
 
@@ -124,7 +124,7 @@ export async function setProgress(db: Database, section_id: string, sentence_id:
   await db.transaction(async tx => {
     await recordReading(tx, sec, Number(sec.progress), p, t);
     await tx.run('UPDATE sections SET progress = ?, last_sentence_id = ?, updated_at = ? WHERE id = ?', [p, sentence_id, t, section_id]);
-    const secs = await listSections(tx, sec.document_id);
+    const secs = await listSectionsMeta(tx, sec.document_id);
     const total = secs.reduce((a, s) => a + Number(s.word_count), 0) || 1;
     const docProgress = secs.reduce((a, s) => a + Number(s.id === section_id ? p : s.progress) * Number(s.word_count), 0) / total;
     await tx.run('UPDATE documents SET progress = ?, last_section_id = ?, last_read_at = ?, updated_at = ? WHERE id = ?', [docProgress, section_id, t, t, sec.document_id]);
@@ -140,10 +140,11 @@ export async function finishSection(ctx: Ctx, section_id: string): Promise<{ ok:
   await ctx.db.transaction(async tx => {
     await recordReading(tx, sec, Number(sec.progress), 1, t);
     await tx.run('UPDATE sections SET progress = 1, finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE id = ?', [t, t, section_id]);
-    const secs = await listSections(tx, sec.document_id);
+    const secs = await listSectionsMeta(tx, sec.document_id);
     const allDone = secs.every(s => s.id === section_id || s.finished_at != null);
     await tx.run('UPDATE documents SET progress = ?, last_section_id = ?, last_read_at = ?, finished_at = CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END, updated_at = ? WHERE id = ?', [allDone ? 1 : secs.reduce((a, s) => a + (s.id === section_id ? 1 : Number(s.progress)) * Number(s.word_count), 0) / (secs.reduce((a, s) => a + Number(s.word_count), 0) || 1), section_id, t, allDone ? 1 : 0, t, t, sec.document_id]);
-    await tx.run('INSERT INTO learning_events(id, type, payload, created_at) VALUES (?,?,?,?)', [uuidv7(), 'section_finished', j.str({ document_id: sec.document_id, section_id, all_done: allDone }), t]);
+    const doc = !sec.title ? await getDocument(tx, sec.document_id) : undefined;
+    await tx.run('INSERT INTO learning_events(id, type, payload, created_at) VALUES (?,?,?,?)', [uuidv7(), 'section_finished', j.str({ document_id: sec.document_id, section_id, title: sec.title || doc?.title || undefined, all_done: allDone }), t]);
   });
   ctx.events.emit('data.changed', { table: 'documents', ids: [sec.document_id] });
   return { ok: true };

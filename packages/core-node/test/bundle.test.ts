@@ -41,6 +41,13 @@ describe('打包后的 sidecar', () => {
       const t = await call('providers.test', { id: p.result.id });
       expect(t.result.error ?? '').not.toMatch(/constructor/);
       expect(t.result.ok).toBe(true);
+      // 跨站 Origin 连接本地 WebSocket 必须被拒绝（4003）
+      const evilCode = await new Promise<number>(resolve => {
+        const evil = new WebSocket(`ws://127.0.0.1:${port}`, { headers: { Origin: 'https://evil.example' } });
+        evil.on('close', code => resolve(code));
+        evil.on('error', () => undefined);
+      });
+      expect(evilCode).toBe(4003);
       ws!.close();
     } finally { child.kill(); llm.close(); }
   }, 60_000);

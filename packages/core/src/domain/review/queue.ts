@@ -67,7 +67,7 @@ export async function makeStep(db: Database, dict: Dict, cw: CardWithTerm, card_
   const meaning = firstMeaning(inContext) || firstMeaning(term.meaning) || glossSummary(translation) || term.short_gloss || '';
   const sentence = ctx?.sentence_text ?? ctx?.text ?? `${term.text_display}`;
   const context: QueueItem['context'] = {
-    id: ctx?.id ?? '', sentence, answer, ...(ctx?.surface ? { surface: ctx.surface } : {}), translation: ctx?.translation ?? '', source: ctx?.source === 'article' ? 'article' : 'dictionary',
+    id: ctx?.id ?? '', ...(ctx?.sentence_id ? { sentence_id: ctx.sentence_id } : {}), sentence, answer, ...(ctx?.surface ? { surface: ctx.surface } : {}), translation: ctx?.translation ?? '', source: ctx?.source === 'article' ? 'article' : 'dictionary',
     ...(ctx?.document_title ? { document_title: ctx.document_title } : {}), ...(ctx?.document_id ? { document_id: ctx.document_id } : {}),
   };
   let options: { id: string; text: string; from?: string }[] | undefined;

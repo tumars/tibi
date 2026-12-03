@@ -9,6 +9,7 @@ import { Toasts } from '../components/Toasts';
 import { TRAY_LOOKUP_USED } from '../lib/analytics';
 import { clearRecentLookups, EXAM_NAMES, INFLECTION_NAMES, loadRecentLookups, parseGloss, rememberLookup } from '../lib/dict';
 import { tl } from '../lib/i18n';
+import { createImportTracker } from '../lib/importTracker';
 import { listenSafe } from '../lib/tauriEvents';
 import { applyTtsSettings } from '../lib/ttsConfig';
 import { fmtPct, isImeKey, STATUS_NAMES } from '../lib/util';
@@ -119,6 +120,11 @@ export function TrayApp() {
     setClipHint(classifyClipboardHint(raw));
   }, []);
 
+  const visibleRef = useRef(!isTauri());
+  const importTrackerRef = useRef<ReturnType<typeof createImportTracker<{ key: string }>> | undefined>(undefined);
+  const importingFor = useRef<string | undefined>(undefined);
+  const startingImport = useRef(0);
+
   // 启动与跨窗口事件同步
   useEffect(() => {
     void refreshSnapshot();
@@ -128,39 +134,43 @@ export function TrayApp() {
 
     const offData = rpc.on('data.changed', d => {
       if (d.table === 'terms' || d.table === 'cards' || d.table === 'documents' || d.table === 'settings') {
-        void refreshSnapshot();
+        // 托盘面板隐藏时不空跑 6 个 RPC；下次 tray_opened 时统一刷新
+        if (visibleRef.current) void refreshSnapshot();
       }
     });
-    const offProg = rpc.on('import.progress', d => {
-      setImporting(cur => (cur?.id && cur.id === d.import_id ? { ...cur, label: d.label } : cur));
+    const tracker = createImportTracker<{ key: string }>({
+      onProgress: (meta, d) => {
+        if (importingFor.current !== meta.key) return;
+        setImporting(cur => (cur ? { ...cur, id: d.import_id, label: d.label } : cur));
+      },
+      onDone: (meta, d) => {
+        if (importingFor.current === meta.key) {
+          setImporting(d.ok
+            ? { id: d.import_id, label: d.summary || tl('导入完成'), docId: d.document_id }
+            : { id: d.import_id, label: tl('导入失败'), err: d.error || tl('导入失败') });
+        }
+        if (d.ok && visibleRef.current) void refreshSnapshot();
+      },
     });
-    const offDone = rpc.on('import.done', d => {
-      if (startingImport.current) {
-        earlyImportDone.current.set(d.import_id, { ok: d.ok, summary: d.summary, document_id: d.document_id, error: d.error });
-        if (earlyImportDone.current.size > 16) earlyImportDone.current.delete(earlyImportDone.current.keys().next().value!);
+    importTrackerRef.current = tracker;
+
+    const applyTheme = (t?: string | null) => {
+      if (t === 'light' || t === 'dark') {
+        if (document.documentElement.dataset.theme !== t) document.documentElement.dataset.theme = t;
+      } else if ('theme' in document.documentElement.dataset) {
+        delete document.documentElement.dataset.theme;
       }
-      setImporting(cur => {
-        if (!cur?.id || cur.id !== d.import_id) return cur;
-        return d.ok
-          ? { id: d.import_id, label: d.summary || tl('导入完成'), docId: d.document_id }
-          : { id: d.import_id, label: tl('导入失败'), err: d.error || tl('导入失败') };
-      });
-      if (d.ok) void refreshSnapshot();
-    });
+    };
 
     const onStorage = (e: StorageEvent) => {
-      if (e.key === 'tibi-theme') {
-        if (e.newValue === 'light' || e.newValue === 'dark') document.documentElement.dataset.theme = e.newValue;
-        else delete document.documentElement.dataset.theme;
-      } else if (e.key === 'tibi.lang') {
-        location.reload();
-      } else if (e.key === 'tibi.dict.recent') {
-        setRecent(loadRecentLookups());
-      }
+      if (!isTauri() && e.key === 'tibi-theme') applyTheme(e.newValue);
+      else if (e.key === 'tibi.lang') location.reload();
+      else if (e.key === 'tibi.dict.recent') setRecent(loadRecentLookups());
     };
     window.addEventListener('storage', onStorage);
 
     const offOpened = listenSafe<{ update?: TrayUpdateBanner }>('tray_opened', payload => {
+      visibleRef.current = true;
       void refreshSnapshot();
       void refreshClipboard();
       if (payload?.update) setUpdateBanner(payload.update);
@@ -172,15 +182,16 @@ export function TrayApp() {
     const offUpdate = listenSafe<TrayUpdateBanner>('tray_update', payload => {
       setUpdateBanner(payload ?? null);
     });
-    const offHidden = listenSafe('tray_hidden', () => { stopSpeaking(); });
+    const offHidden = listenSafe('tray_hidden', () => {
+      visibleRef.current = false;
+      stopSpeaking();
+    });
     const offTheme = listenSafe<{ theme?: string }>('tray_theme', payload => {
-      const t = payload?.theme;
-      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-      else delete document.documentElement.dataset.theme;
+      applyTheme(payload?.theme);
     });
 
     return () => {
-      offData(); offProg(); offDone();
+      offData(); tracker.dispose(); importTrackerRef.current = undefined;
       window.removeEventListener('storage', onStorage);
       offOpened(); offUpdate(); offHidden(); offTheme();
     };
@@ -188,9 +199,6 @@ export function TrayApp() {
 
   // 词典联想
   const skipNextAutoPick = useRef(false);
-  const importingFor = useRef<string | undefined>(undefined);
-  const startingImport = useRef(0);
-  const earlyImportDone = useRef(new Map<string, { ok: boolean; summary?: string; document_id?: string; error?: string }>());
   const wordRef = useRef<string | undefined>(undefined);
   wordRef.current = word;
   const entryReq = useRef(0);
@@ -286,23 +294,15 @@ export function TrayApp() {
 
   const startImport = useCallback(async (source: { type: 'url'; url: string } | { type: 'text'; text: string }) => {
     const key = source.type === 'url' ? source.url : source.text;
-    if (startingImport.current > 0 || (importingFor.current === key && importing && !importing.err && !importing.docId)) return;
+    const tracker = importTrackerRef.current;
+    if (!tracker || startingImport.current > 0 || (importingFor.current === key && importing && !importing.err && !importing.docId)) return;
     importingFor.current = key;
     startingImport.current++;
     setImporting({ label: tl('开始导入…') });
     try {
-      const { import_id } = await rpc.call('documents.import', { source, origin: 'user' });
+      const import_id = await tracker.start({ source, origin: 'user' }, { key });
       if (importingFor.current !== key) return;
-      const early = earlyImportDone.current.get(import_id);
-      if (early) {
-        earlyImportDone.current.delete(import_id);
-        setImporting(early.ok
-          ? { id: import_id, label: early.summary || tl('导入完成'), docId: early.document_id }
-          : { id: import_id, label: tl('导入失败'), err: early.error || tl('导入失败') });
-        if (early.ok) void refreshSnapshot();
-        return;
-      }
-      setImporting(cur => (cur?.docId || cur?.err ? cur : { id: import_id, label: tl('正在导入…') }));
+      setImporting(cur => (cur?.docId || cur?.err ? cur : { id: import_id, label: cur?.label && cur.label !== tl('开始导入…') ? cur.label : tl('正在导入…') }));
     } catch (e) {
       if (importingFor.current !== key) return;
       const msg = errorInfo(e).message;
@@ -311,7 +311,7 @@ export function TrayApp() {
     } finally {
       startingImport.current = Math.max(0, startingImport.current - 1);
     }
-  }, [importing, refreshSnapshot]);
+  }, [importing]);
 
   const items = sug?.items ?? [];
   const visibleItems = items.slice(0, 5);

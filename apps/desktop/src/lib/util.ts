@@ -59,6 +59,8 @@ export function throttle<A extends unknown[]>(fn: (...a: A) => void, ms: number)
   const run = (...a: A) => { last = a; const now = Date.now(); if (now - t >= ms) { t = now; fn(...a); } else if (!timer) timer = setTimeout(() => { timer = undefined; t = Date.now(); fn(...last!); }, ms - (now - t)); };
   /** 还有一次等着没发的话，现在就发 */
   run.flush = () => { if (!timer) return; clearTimeout(timer); timer = undefined; t = Date.now(); fn(...last!); };
+  /** 取消未触发的尾部调用 */
+  run.cancel = () => { if (timer) { clearTimeout(timer); timer = undefined; } last = undefined; };
   return run;
 }
 

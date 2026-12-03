@@ -57,12 +57,11 @@ export function getUpdateMode(): UpdateMode {
 export function setUpdateMode(mode: UpdateMode) {
   try {
     localStorage.setItem(MODE_KEY, mode);
-    localStorage.setItem(LEGACY_AUTO_KEY, mode === 'off' ? '0' : '1');
+    localStorage.removeItem(LEGACY_AUTO_KEY);
   } catch { /* */ }
 }
 
 export const autoCheckOn = () => getUpdateMode() !== 'off';
-export const setAutoCheck = (on: boolean) => setUpdateMode(on ? 'auto' : 'off');
 
 export function getLastCheckedAt(): number {
   try {
@@ -220,19 +219,4 @@ export async function installUpdate(onStage: (s: InstallStage) => void, opts: { 
   try { await invoke('update_install', { skipBackup: !!opts.skipBackup }); }
   catch (e) { const m = String(e); throw m.startsWith(BACKUP_FAILED) ? new BackupFailed(m.slice(BACKUP_FAILED.length)) : e; }
   finally { off(); }
-}
-
-/** 兼容旧调用：按冷却窗口自动检查；推荐使用 store/update.ts 的 startUpdatePolling */
-export function startAutoUpdateCheck(onFound: (version: string) => void): () => void {
-  if (isAppStore || !isTauri()) return () => undefined;
-  const tick = async () => {
-    if (!shouldAutoCheck()) return;
-    const r = await checkUpdate().catch(() => undefined);
-    if (!r) return;
-    markChecked();
-    if (r.available) onFound(r.version);
-  };
-  const first = setTimeout(() => void tick(), 15_000);
-  const h = setInterval(() => void tick(), POLL_TICK_MS);
-  return () => { clearTimeout(first); clearInterval(h); };
 }

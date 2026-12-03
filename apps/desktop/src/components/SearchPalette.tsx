@@ -101,9 +101,7 @@ export function SearchPalette() {
       icon: updPhase === 'ready' ? <RotateCw size={15} /> : <ArrowUpCircle size={15} />,
       run: () => {
         setOpen(false);
-        const u = useUpdate.getState();
-        if (u.phase === 'ready' || u.phase === 'available' || u.phase === 'downloading' || u.phase === 'backup_failed') u.openModal();
-        else void u.check({ manual: true, openModal: true });
+        useUpdate.getState().openOrCheck();
       },
     }] : []),
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -170,7 +168,7 @@ export function SearchPalette() {
             {searching && <div className="pal-empty">{tl('正在搜索…')}</div>}
             {rows.map((r, i) => {
               const head = r.group && r.group !== lastGroup ? <div className="pal-group">{r.group}</div> : null; lastGroup = r.group || lastGroup;
-              return <div key={r.key}>{head}<div className={`pal-row${i === sel ? ' on' : ''}${r.key === 'ask' ? ' ask' : ''}`} onMouseMove={() => setSel(i)} onClick={() => void r.run()}>
+              return <div key={r.key}>{head}<div className={`pal-row${i === sel ? ' on' : ''}${r.key === 'ask' ? ' ask' : ''}`} onMouseEnter={() => setSel(i)} onClick={() => void r.run()}>
                 <span className="ic">{r.icon}</span><span className="body"><span className="tt">{r.title}</span>{r.sub && <span className="sb">{r.sub}</span>}</span>
                 {r.tag && <span className="tg">{r.tag}</span>}{i === sel && <CornerDownLeft size={13} className="ent" />}
               </div></div>;

@@ -104,6 +104,7 @@ export async function smokeTestSidecar(binaryPath, { timeoutMs = 15_000 } = {}) 
             finish(new Error(`sidecar system.status 缺少 db_path：${trimmed}`));
             return;
           }
+          child.stdin.end();
           finish(null, frame.result);
           return;
         }
@@ -117,7 +118,6 @@ export async function smokeTestSidecar(binaryPath, { timeoutMs = 15_000 } = {}) 
       });
 
       child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"system.status","params":{}}\n');
-      child.stdin.end();
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -169,26 +169,37 @@ describe('电台端到端流程：订阅、搜播客、听读导入、转写、�
     expect(withTr.items).toHaveLength(1);
     expect(withTr.items[0]!.has_transcript).toBe(true);
 
-    // 导入带官方字幕的单集（shelve: false，不进书架）
+    // 导入带官方字幕的单集（shelve: false，不进书架，未显式 download 时不会静默下载音频）
     const done = await imported(await core.call<{ import_id: string }>('documents.import', { source: { type: 'podcast_item', id: withTr.items[0]!.id }, shelve: false }));
     expect(done.ok).toBe(true);
     const doc = await core.call<Document>('documents.get', { id: done.document_id! });
     expect(doc.kind).toBe('episode');
     expect(doc.shelved).toBe(false);
+    expect(doc.is_favorite).toBe(false);
     expect(doc.episode?.transcript_source).toBe('rss_vtt');
     expect(doc.episode?.media_url).toBe('https://cdn.example.com/ep101.mp3');
+    expect(doc.episode?.media_path).toBeUndefined();
 
     const sec = await core.call<SectionContent>('sections.get', { id: doc.sections[0]!.id });
     expect(sec.sentences).toHaveLength(3);
     expect(sec.sentences[0]).toMatchObject({ start_ms: 1000, end_ms: 6100, speaker: 'Alex' });
     expect(sec.sentences[1]).toMatchObject({ start_ms: 6500, end_ms: 10000, speaker: 'Sam' });
 
-    // 等后台静默缓存与官方章节落盘
+    // 未显式下载前，不静默下载音频，但官方章节仍后台落盘
     await new Promise(r => setTimeout(r, 60));
+    expect(cachedUrl).toBeUndefined();
+    const beforeDownload = await core.call<Document>('documents.get', { id: doc.id });
+    expect(beforeDownload.episode?.media_path).toBeUndefined();
+    expect(beforeDownload.ai?.chapters?.model).toBe('rss');
+
+    // 显式调用 documents.ensureMedia 下载音频后落盘，feeds.items 显示 media_downloaded = true
+    const ensured = await core.call<{ media_path?: string }>('documents.ensureMedia', { id: doc.id });
     expect(cachedUrl).toBe('https://cdn.example.com/ep101.mp3');
+    expect(ensured.media_path).toMatch(/^media:podcasts\//);
     const refreshed = await core.call<Document>('documents.get', { id: doc.id });
     expect(refreshed.episode?.media_path).toMatch(/^media:podcasts\//);
-    expect(refreshed.ai?.chapters?.model).toBe('rss');
+    const listAfterDl = await core.call<{ items: FeedItemView[] }>('feeds.items', { kind: 'podcast', filter: 'all' });
+    expect(listAfterDl.items.find(i => i.document_id === doc.id)?.media_downloaded).toBe(true);
 
     // 保存播放进度（不污染撤销栈）
     await core.call('documents.playback', { id: doc.id, playback_ms: 90_000, duration_ms: 180_000 });
@@ -315,12 +326,14 @@ describe('电台端到端流程：订阅、搜播客、听读导入、转写、�
     let doc = await core.call<Document>('documents.get', { id: done.document_id! });
     expect(doc.episode?.transcript_source).toBe('none');
 
-    // 等后台静默缓存结束后，调用 ensureMedia 复用已有缓存不重复下载
-    await new Promise(r => setTimeout(r, 50));
-    const beforeEnsure = downloadCalls;
+    // 调用 ensureMedia 显式下载一次，再次调用复用已有缓存不重复下载
+    expect(downloadCalls).toBe(0);
     const ensured = await core.call<{ media_path?: string; media_url?: string }>('documents.ensureMedia', { id: doc.id });
     expect(ensured.media_path).toMatch(/^media:podcasts\//);
-    expect(downloadCalls).toBe(Math.max(1, beforeEnsure));
+    expect(downloadCalls).toBe(1);
+    const ensured2 = await core.call<{ media_path?: string; media_url?: string }>('documents.ensureMedia', { id: doc.id });
+    expect(ensured2.media_path).toBe(ensured.media_path);
+    expect(downloadCalls).toBe(1);
 
     // 回写本地离线 Whisper 片段（包含两段应合并为一句的碎片）
     const localRes = await core.call<{ sentences: number; transcript_source: string }>('documents.transcribe', {
@@ -341,5 +354,172 @@ describe('电台端到端流程：订阅、搜播客、听读导入、转写、�
     expect(sec.sentences).toHaveLength(2);
     expect(sec.sentences[0]).toMatchObject({ text: 'Welcome back to our offline podcast.', start_ms: 0, end_ms: 3600 });
     expect(sec.sentences[1]).toMatchObject({ text: 'Audio never leaves your Mac.', start_ms: 4200, end_ms: 8100 });
+  });
+
+  it('单集收藏、按下载标记导入、磁盘文件缺失校验、删除单集音频与缓存清理保护收藏单集', async () => {
+    const files = new Map<string, number>();
+    const mediaEvents: Array<{ document_id: string; status: string }> = [];
+    const { core } = await setup(url => {
+      if (url === 'https://techtalk.example.com/rss') return { status: 200, content_type: 'application/rss+xml', body: PODCAST_RSS };
+      if (url === 'https://cdn.example.com/ep101.vtt') return { status: 200, content_type: 'text/vtt', body: SAMPLE_VTT };
+      return undefined;
+    }, {
+      downloadMedia: async (_url, key, opts) => {
+        const path = `media:podcasts/${key}.mp3`;
+        opts?.onProgress?.(512, 1024);
+        opts?.onProgress?.(1024, 1024);
+        files.set(path, 1024);
+        return { path, bytes: 1024, mime: 'audio/mpeg' };
+      },
+      mediaExists: async p => files.has(p),
+      removeMedia: async p => files.delete(p),
+      mediaCacheInfo: async (max = 10_000) => ({
+        bytes: [...files.values()].reduce((s, n) => s + n, 0),
+        files: files.size,
+        max_bytes: max,
+      }),
+      pruneMediaCache: async (_max, opts) => {
+        const keep = new Set(opts?.protectedPaths ?? []);
+        const removed_paths: string[] = [];
+        let freed_bytes = 0;
+        for (const [p, sz] of [...files.entries()]) {
+          if (keep.has(p)) continue;
+          files.delete(p);
+          removed_paths.push(p);
+          freed_bytes += sz;
+        }
+        return { freed_bytes, removed_paths };
+      },
+      clearMediaCache: async opts => {
+        const keep = new Set(opts?.protectedPaths ?? []);
+        const removed_paths: string[] = [];
+        let freed_bytes = 0;
+        let kept_files = 0;
+        let kept_bytes = 0;
+        for (const [p, sz] of [...files.entries()]) {
+          if (keep.has(p)) { kept_files++; kept_bytes += sz; continue; }
+          files.delete(p);
+          removed_paths.push(p);
+          freed_bytes += sz;
+        }
+        return { freed_bytes, removed_paths, kept_files, kept_bytes };
+      },
+    });
+    core.events.on((ev, data) => {
+      if (ev === 'media.progress') mediaEvents.push(data as { document_id: string; status: string });
+    });
+
+    await core.call('feeds.add', { url: 'https://techtalk.example.com/rss', kind: 'podcast' });
+    const allItems = (await core.call<{ items: FeedItemView[] }>('feeds.items', { kind: 'podcast', filter: 'all' })).items;
+    const ep101 = allItems.find(i => i.title.includes('101'))!;
+    const ep100 = allItems.find(i => i.title.includes('100'))!;
+
+    // 1. 仅收藏 ep101（不进书架、不标已读、不下载音频）
+    const favImport = await imported(await core.call<{ import_id: string }>('documents.import', {
+      source: { type: 'podcast_item', id: ep101.id },
+      shelve: false,
+      favorite: true,
+      mark_seen: false,
+    }));
+    expect(favImport.ok).toBe(true);
+    const favDoc = await core.call<Document>('documents.get', { id: favImport.document_id! });
+    expect(favDoc.is_favorite).toBe(true);
+    expect(favDoc.shelved).toBe(false);
+    expect(favDoc.episode?.media_path).toBeUndefined();
+
+    // 列表保留未读态，且在 favorite 筛选、documents.list({ favorite: true, shelf: 'all' }) 和 feeds.status 均可见
+    const favFeedItems = await core.call<{ items: FeedItemView[] }>('feeds.items', { kind: 'podcast', filter: 'favorite' });
+    expect(favFeedItems.items).toHaveLength(1);
+    expect(favFeedItems.items[0]).toMatchObject({ id: ep101.id, state: 'new', is_favorite: true, media_downloaded: false });
+    const favDocs = await core.call<{ items: Document[] }>('documents.list', { kind: 'episode', favorite: true, shelf: 'all' });
+    expect(favDocs.items).toHaveLength(1);
+    expect(favDocs.items[0]!.is_favorite).toBe(true);
+    const status = await core.call<{ radio_favorites: number }>('feeds.status', {});
+    expect(status.radio_favorites).toBe(1);
+
+    // 2. 下载已收藏的 ep101 与未收藏的 ep100（带 download: true）
+    await core.call('documents.ensureMedia', { id: favDoc.id });
+    expect(mediaEvents.some(e => e.document_id === favDoc.id && e.status === 'downloading')).toBe(true);
+    expect(mediaEvents.some(e => e.document_id === favDoc.id && e.status === 'done')).toBe(true);
+
+    const normImport = await imported(await core.call<{ import_id: string }>('documents.import', {
+      source: { type: 'podcast_item', id: ep100.id },
+      shelve: false,
+      download: true,
+      mark_seen: false,
+    }));
+    expect(normImport.ok).toBe(true);
+    const normDoc = await core.call<Document>('documents.get', { id: normImport.document_id! });
+    expect(normDoc.episode?.media_path).toBeTruthy();
+
+    // 3. system.mediaCache 报告受保护收藏数；默认清理缓存仅清理未收藏的 ep100，保留收藏的 ep101
+    const cacheInfo = await core.call<{ files: number; favorite_files: number }>('system.mediaCache', {});
+    expect(cacheInfo.favorite_files).toBe(1);
+    const cleared = await core.call<{ freed_bytes: number; kept_files: number; removed_paths: string[] }>('system.clearMediaCache', {});
+    expect(cleared.kept_files).toBe(1);
+    expect(cleared.removed_paths).toEqual([normDoc.episode!.media_path!]);
+    expect((await core.call<Document>('documents.get', { id: favDoc.id })).episode?.media_path).toBeTruthy();
+    expect((await core.call<Document>('documents.get', { id: normDoc.id })).episode?.media_path).toBeUndefined();
+
+    // 4. 若收藏单集文件在磁盘被意外删除，feeds.items / documents.list / documents.get 均会自动清理失效 media_path，防止误显示已下载
+    const favPath = (await core.call<Document>('documents.get', { id: favDoc.id })).episode!.media_path!;
+    files.delete(favPath);
+    const afterMissingFeed = await core.call<{ items: FeedItemView[] }>('feeds.items', { kind: 'podcast', filter: 'favorite' });
+    expect(afterMissingFeed.items[0]?.media_downloaded).toBe(false);
+    const afterMissingDocs = await core.call<{ items: Document[] }>('documents.list', { kind: 'episode', favorite: true, shelf: 'all' });
+    expect(afterMissingDocs.items[0]?.episode?.media_path).toBeUndefined();
+    expect((await core.call<Document>('documents.get', { id: favDoc.id })).episode?.media_path).toBeUndefined();
+
+    // 5. 重新下载后再调用 documents.removeMedia 可删除本地音频
+    await core.call('documents.ensureMedia', { id: favDoc.id });
+    expect((await core.call<Document>('documents.get', { id: favDoc.id })).episode?.media_path).toBeTruthy();
+    const removed = await core.call<{ removed: boolean }>('documents.removeMedia', { id: favDoc.id });
+    expect(removed.removed).toBe(true);
+    expect((await core.call<Document>('documents.get', { id: favDoc.id })).episode?.media_path).toBeUndefined();
+  });
+
+  it('首次带 download: true 下载音频中途失败时，仍回填 feed_items.document_id 以便直接重试下载', async () => {
+    let failOnce = true;
+    const files = new Map<string, number>();
+    const { core } = await setup(url => {
+      if (url === 'https://techtalk.example.com/rss') return { status: 200, content_type: 'application/rss+xml', body: PODCAST_RSS };
+      if (url === 'https://cdn.example.com/ep101.vtt') return { status: 200, content_type: 'text/vtt', body: SAMPLE_VTT };
+      return undefined;
+    }, {
+      downloadMedia: async (_url, key) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('模拟网络中断');
+        }
+        const path = `media:podcasts/${key}.mp3`;
+        files.set(path, 2048);
+        return { path, bytes: 2048, mime: 'audio/mpeg' };
+      },
+      mediaExists: async p => files.has(p),
+    });
+
+    await core.call('feeds.add', { url: 'https://techtalk.example.com/rss', kind: 'podcast' });
+    const list = await core.call<{ items: FeedItemView[] }>('feeds.items', { kind: 'podcast', filter: 'unread' });
+    const ep101 = list.items.find(i => i.title.includes('101'))!;
+
+    const failed = await imported(await core.call<{ import_id: string }>('documents.import', {
+      source: { type: 'podcast_item', id: ep101.id },
+      download: true,
+      shelve: false,
+      mark_seen: false,
+    }));
+    expect(failed.ok).toBe(false);
+
+    // 即使首次下载失败，feed_item 也已关联 document_id 且 media_downloaded = false
+    const afterFail = await core.call<{ items: FeedItemView[] }>('feeds.items', { kind: 'podcast', filter: 'unread' });
+    const linked = afterFail.items.find(i => i.id === ep101.id)!;
+    expect(linked.document_id).toBeTruthy();
+    expect(linked.media_downloaded).toBe(false);
+
+    // 直接通过 documents.ensureMedia 重试下载即可成功
+    const ensured = await core.call<{ media_path?: string }>('documents.ensureMedia', { id: linked.document_id! });
+    expect(ensured.media_path).toBeTruthy();
+    const afterRetry = await core.call<{ items: FeedItemView[] }>('feeds.items', { kind: 'podcast', filter: 'unread' });
+    expect(afterRetry.items.find(i => i.id === ep101.id)?.media_downloaded).toBe(true);
   });
 });

@@ -12,8 +12,8 @@ import { isTextBlock, segmentMarkdown } from '../text/segment.js';
 import { getTermsByTexts } from '../terms/repo.js';
 import { checkUrlShape, listDocuments, submitImport } from './methods.js';
 import { runImport, type ImportInput } from './pipeline.js';
-import { restoreDeletedDocument, softDeleteDocument } from './sections.js';
-import { getDocument, listSections, listSentences, setDocumentTags, toSummary, WPM } from './repo.js';
+import { restoreDeletedDocument } from './sections.js';
+import { documentTags, getDocument, listSectionsMeta, listSentences, setDocumentTags, toSummary, WPM } from './repo.js';
 
 /** 对话里导入最多等这么久：取网页超时、PDF 大时还没完就先告诉用户在后台继续 */
 const IMPORT_WAIT_MS = 3 * 60_000;
@@ -30,7 +30,7 @@ export const documentsCapabilities: CapabilityMap = {
     params: Type.Object({ id: S.id, section_id: Type.Optional(S.id), paragraphs: Type.Optional(Type.Array(Type.Integer(), { minItems: 2, maxItems: 2, description: '[起, 止]，含两端' })), with: Type.Optional(Type.Array(Type.Union([Type.Literal('tokens'), Type.Literal('ai'), Type.Literal('translations')]))) }),
     async run(p, ctx) {
       const d = await getDocument(ctx.db, p.id); if (!d || d.deleted_at) throw new TibiError('not_found', '文章不在了');
-      const secs = await listSections(ctx.db, p.id);
+      const secs = await listSectionsMeta(ctx.db, p.id);
       const sec = p.section_id ? secs.find(s => s.id === p.section_id) : secs.find(s => s.id === d.last_section_id) ?? secs[0];
       if (!sec) throw new TibiError('not_found', '找不到这一章');
       const rows = await listSentences(ctx.db, sec.id);
@@ -38,10 +38,10 @@ export const documentsCapabilities: CapabilityMap = {
       for (const r of rows) { const a = byPara.get(r.paragraph_idx) ?? []; a.push(r); byPara.set(r.paragraph_idx, a); }
       let paragraphs = [...byPara.entries()].sort((a, b) => a[0] - b[0]).map(([idx, ss]) => ({ idx, text: ss.map(s => s.text).join(' '), sentence_ids: ss.map(s => s.id) }));
       if (p.paragraphs) { const [from = 0, to = Infinity] = p.paragraphs; paragraphs = paragraphs.filter(x => x.idx >= from && x.idx <= to); }
-      const tokens = p.with?.includes('tokens') ? paragraphs.map(x => rows.filter(r => x.sentence_ids.includes(r.id)).flatMap(r => j.parse<Token[]>(r.tokens, []))) : undefined;
+      const tokens = p.with?.includes('tokens') ? paragraphs.map(x => (byPara.get(x.idx) ?? []).flatMap(r => j.parse<Token[]>(r.tokens, []))) : undefined;
       let ai: Record<string, AiResult> | undefined;
       if (p.with?.includes('ai')) { ai = {}; for (const r of await ctx.db.all<{ task: string; output: string; model: string; prompt_version: string; created_at: number }>("SELECT task, output, model, prompt_version, created_at FROM ai_results WHERE scope IN ('document', 'section') AND target_id IN (?, ?) AND deleted_at IS NULL", [p.id, sec.id])) ai[r.task] = { task: r.task, output: j.parse(r.output, null), model: r.model, prompt_version: r.prompt_version, created_at: Number(r.created_at) }; }
-      return { document: await toSummary(ctx.db, d), section: { id: sec.id, title: sec.title, paragraphs, tokens, ai }, sections: secs.map(s => ({ id: s.id, idx: s.idx, title: s.title })) };
+      return { document: await toSummary(ctx.db, d, secs), section: { id: sec.id, title: sec.title, paragraphs, tokens, ai }, sections: secs.map(s => ({ id: s.id, idx: s.idx, title: s.title })) };
     },
   }),
   search_documents: capability({
@@ -70,12 +70,12 @@ export const documentsCapabilities: CapabilityMap = {
     params: Type.Object({ id: S.id, tags: Type.Optional(Type.Array(Type.String())), genre: Type.Optional(S.genre), replace: Type.Optional(Type.Boolean()) }),
     async run(p, ctx) {
       const d = await getDocument(ctx.db, p.id); if (!d || d.deleted_at) throw new TibiError('not_found', '文章不在了');
-      const prev = await toSummary(ctx.db, d);
+      const prevTags = await documentTags(ctx.db, p.id);
       await ctx.db.transaction(async tx => {
         if (p.tags) await setDocumentTags(tx, p.id, p.tags, { source: ctx.caller.origin === 'ui' ? 'user' : 'tibi', replace: p.replace });
         if (p.genre && p.genre !== d.genre) await tx.run('UPDATE documents SET genre = ?, updated_at = ? WHERE id = ?', [p.genre, now(), p.id]);
       });
-      const undo = await recordUndo(ctx.db, ctx, { tool: 'tag_document', args: p, undo_payload: { id: p.id, tags: prev.tags, genre: d.genre } });
+      const undo = await recordUndo(ctx.db, ctx, { tool: 'tag_document', args: p, undo_payload: { id: p.id, tags: prevTags, genre: d.genre } });
       ctx.events.emit('data.changed', { table: 'documents', ids: [p.id] });
       return { document: await toSummary(ctx.db, (await getDocument(ctx.db, p.id))!), undo };
     },
@@ -94,8 +94,18 @@ export const documentsCapabilities: CapabilityMap = {
       return `删除 ${p.ids.length} 篇：${titles.slice(0, 10).join('、')}${titles.length > 10 ? ' 等' : ''}`;
     },
     async run(p, ctx) {
-      await ctx.db.transaction(async tx => { for (const id of p.ids) await softDeleteDocument({ ...ctx, db: tx }, id); });
-      return { deleted: p.ids.length, undo: await recordUndo(ctx.db, ctx, { tool: 'delete_documents', args: p, undo_payload: { ids: p.ids } }) };
+      const ids = [...new Set(p.ids)];
+      const t = now();
+      await ctx.db.transaction(async tx => {
+        for (const id of ids) {
+          const d = await getDocument(tx, id);
+          if (!d || d.deleted_at) throw new TibiError('not_found', '文章不在了');
+          await tx.run('UPDATE documents SET deleted_at = ?, updated_at = ? WHERE id = ?', [t, t, id]);
+        }
+      });
+      const undo = await recordUndo(ctx.db, ctx, { tool: 'delete_documents', args: p, undo_payload: { ids } });
+      ctx.events.emit('data.changed', { table: 'documents', ids });
+      return { deleted: ids.length, undo };
     },
   }),
   fetch_url: capability({
@@ -163,11 +173,19 @@ export const documentsCapabilities: CapabilityMap = {
     name: 'save_document', description: '把一篇文章存进书架（需确认）', perm: 'confirm', undoable: true,
     params: Type.Object({ kind: S.kind, genre: S.genre, title: Type.String(), author: Type.Optional(Type.String()), source: Type.String(), lang: Type.String(), sections: Type.Array(Type.Object({ title: Type.String(), paragraphs: Type.Array(Type.Object({ text: Type.String(), block_type: Type.String() })) })), tags: Type.Optional(Type.Array(Type.String())), cover_path: Type.Optional(Type.String()), original_path: Type.Optional(Type.String()) }),
     async run(p, ctx) {
-      // 复用导入流水线：把结构化内容拼回 Markdown 走一遍（去重、标注、事件都一致）
-      const md = p.sections.map(s => (p.sections.length > 1 ? `# ${s.title}\n\n` : '') + s.paragraphs.map(x => x.block_type === 'code' ? '```\n' + x.text + '\n```' : x.block_type === 'heading' ? `## ${x.text}` : x.text).join('\n\n')).join('\n\n');
-      const r = await runImport({ id: uuidv7(), progress() {} }, ctx, { source: { type: 'text', text: md, title: p.title }, hints: { kind: p.kind as never, genre: p.genre as never, tags: p.tags } });
-      const undo = await recordUndo(ctx.db, ctx, { tool: 'save_document', args: { id: r.document_id }, undo_payload: { document_id: r.document_id } });
-      return { document_id: r.document_id, section_ids: (await listSections(ctx.db, r.document_id)).map(s => s.id), undo };
+      // 复用导入流水线：把结构化内容拼回 Markdown 走一遍（去重、标注、事件、撤销都一致）
+      const fmtPara = (x: { text: string; block_type: string }) =>
+        x.block_type === 'code' ? '```\n' + x.text + '\n```'
+          : x.block_type === 'heading' ? `## ${x.text}`
+            : x.block_type === 'list_item' ? `- ${x.text}`
+              : x.block_type === 'quote' ? `> ${x.text}`
+                : x.text;
+      const md = p.sections.map(s => (p.sections.length > 1 ? `# ${s.title}\n\n` : '') + s.paragraphs.map(fmtPara).join('\n\n')).join('\n\n');
+      const r = await runImport({ id: uuidv7(), progress() {} }, ctx, {
+        source: { type: 'text', text: md, title: p.title, author: p.author, generated: p.source === 'tibi_generated' },
+        hints: { kind: p.kind as never, genre: p.genre as never, tags: p.tags },
+      });
+      return { document_id: r.document_id, section_ids: (await listSectionsMeta(ctx.db, r.document_id)).map(s => s.id), ...(r.undo ? { undo: r.undo } : {}) };
     },
   }),
   import_document: capability({
@@ -221,8 +239,4 @@ registerUndo<{ id: string; tags: string[]; genre: string }>('tag_document', asyn
   await ctx.db.run('UPDATE documents SET genre = ?, updated_at = ? WHERE id = ?', [p.genre, now(), p.id]);
   await setDocumentTags(ctx.db, p.id, p.tags, { replace: true });
   ctx.events.emit('data.changed', { table: 'documents', ids: [p.id] });
-});
-
-registerUndo<{ document_id: string }>('save_document', async (p, ctx) => {
-  await softDeleteDocument(ctx, p.document_id);
 });

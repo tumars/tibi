@@ -5,7 +5,7 @@ import type { Dict } from '../../dict/types.js';
 import { TibiError, type Genre, type UsageSummary } from '../../types.js';
 import { parseJsonLoose } from '../documents/analyze.js';
 import { forecast } from '../review/queue.js';
-import { startOfToday } from '../shared/cards.js';
+import { LIVE_CARD_SQL, startOfToday } from '../shared/cards.js';
 import { dateKey, rollupToday } from './rollup.js';
 
 /** 统计（00 §3.6、06）：读 daily_stats（先懒汇总今天）、review_logs、documents */
@@ -98,18 +98,26 @@ export const statsMethods: MethodMap = {
   'stats.summary': method(Type.Object({ range: Type.Union([Type.Literal(30), Type.Literal(90), Type.Literal(180)], { default: 30 }) }), async (p, ctx) => summary(ctx.db, p.range ?? 30, ctx.dict), '四张指标卡'),
   'stats.series': method(Type.Object({ metrics: Type.Array(Type.String()), days: Type.Integer({ minimum: 1, maximum: 730, default: 30 }) }), async (p, ctx) => series(ctx.db, p.metrics, p.days ?? 30, ctx.dict), '折线、柱状、热力图共用'),
   'stats.retention': method(Type.Object({ weeks: Type.Integer({ minimum: 1, maximum: 52, default: 8 }) }), async (p, ctx) => {
-    const weeks = p.weeks ?? 8; const out = [];
+    const weeks = p.weeks ?? 8;
+    const WEEK = 7 * 86_400_000;
     const end = startOfToday() + 86_400_000;
-    for (let w = weeks - 1; w >= 0; w--) {
-      const to = end - w * 7 * 86_400_000, from = to - 7 * 86_400_000;
-      const rows = await ctx.db.all<{ rating: number; n: number }>('SELECT rating, count(*) AS n FROM review_logs_valid WHERE reviewed_at >= ? AND reviewed_at < ? GROUP BY rating', [from, to]);
-      const ratings: [number, number, number, number] = [0, 0, 0, 0];
-      for (const r of rows) ratings[Number(r.rating) - 1] = Number(r.n);
-      const total = ratings.reduce((a, b) => a + b, 0);
-      out.push({ ratings, retention: total ? (total - ratings[0]) / total : 0 });
+    const start = end - weeks * WEEK;
+    const buckets: [number, number, number, number][] = Array.from({ length: weeks }, () => [0, 0, 0, 0]);
+    const rows = await ctx.db.all<{ reviewed_at: number; rating: number }>(
+      'SELECT reviewed_at, rating FROM review_logs_valid WHERE reviewed_at >= ? AND reviewed_at < ? AND rating BETWEEN 1 AND 4',
+      [start, end],
+    );
+    for (const r of rows) {
+      const idx = Math.floor((Number(r.reviewed_at) - start) / WEEK);
+      if (idx >= 0 && idx < weeks) buckets[idx]![Number(r.rating) - 1]!++;
     }
+    const out = buckets.map(ratings => {
+      const total = ratings[0] + ratings[1] + ratings[2] + ratings[3];
+      return { ratings, retention: total ? (total - ratings[0]) / total : 0 };
+    });
+    const t = now();
     const lapses = Number((await ctx.db.get<{ n: number }>('SELECT COALESCE(sum(c.lapses), 0) AS n FROM cards c JOIN terms t ON t.id = c.term_id WHERE c.deleted_at IS NULL AND t.deleted_at IS NULL'))?.n ?? 0);
-    const leeches = Number((await ctx.db.get<{ n: number }>('SELECT count(*) AS n FROM cards c JOIN terms t ON t.id = c.term_id WHERE c.deleted_at IS NULL AND c.suspended = 0 AND c.lapses >= 3 AND t.deleted_at IS NULL AND t.in_wordbook = 1 AND t.status <= 5'))?.n ?? 0);
+    const leeches = Number((await ctx.db.get<{ n: number }>(`SELECT count(*) AS n FROM cards c JOIN terms t ON t.id = c.term_id WHERE ${LIVE_CARD_SQL} AND c.lapses >= 3`, [t]))?.n ?? 0);
     return { weeks: out, lapses, leeches };
   }, '"复习表现"面板'),
   'stats.genres': method(Type.Object({ range: Type.Integer({ minimum: 1, maximum: 730, default: 30 }) }), async (p, ctx) => {
@@ -181,7 +189,7 @@ async function insight(ctx: Ctx, regenerate: boolean) {
   const ser = await series(ctx.db, ['minutes', 'reviews'], 14, ctx.dict);
   const genres = await ctx.call<{ genre: string; words: number }[]>('stats.genres', { range: 30 });
   const due = (await forecast(ctx.db, 1))[0] ?? 0;
-  const leeches = Number((await ctx.db.get<{ n: number }>('SELECT count(*) AS n FROM cards c JOIN terms t ON t.id = c.term_id WHERE c.deleted_at IS NULL AND c.suspended = 0 AND c.lapses >= 3 AND t.deleted_at IS NULL AND t.in_wordbook = 1 AND t.status <= 5'))?.n ?? 0);
+  const leeches = Number((await ctx.db.get<{ n: number }>(`SELECT count(*) AS n FROM cards c JOIN terms t ON t.id = c.term_id WHERE ${LIVE_CARD_SQL} AND c.lapses >= 3`, [now()]))?.n ?? 0);
   const data = { last_30_days: s30, last_14_days_minutes: ser.series.minutes, last_14_days_reviews: ser.series.reviews, genres, due_today: due, leeches };
   const r = await ctx.ai.complete({ tier: 'fast',
     system: `你是英语学习教练 Tibi。根据用户最近的学习数据（JSON，只有计数），用中文写 2–3 句观察：说清一个变化或现象，再给一个具体建议。不要客套、不要打气、不要编造数据里没有的东西。再从这些动作里挑 1–3 个最相关的：${Object.keys(INSIGHT_ACTIONS).join(', ')}。只输出 JSON：{"text": "...", "actions": ["review"]}`,

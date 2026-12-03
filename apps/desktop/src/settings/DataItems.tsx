@@ -4,17 +4,20 @@ import { Modal } from '../components/Modal';
 import { Switch } from '../components/Switch';
 import { SettingItem } from '../components/ui';
 import { errorInfo, isTauri, rpc, type Result } from '../rpc';
+import { useAudio } from '../store/audio';
+import { useMediaDownloads } from '../store/mediaDownloads';
 import { toast } from '../store/ui';
 import { copyToClipboard } from '../lib/external';
 import { saveText } from '../lib/files';
 import { locale, tl } from '../lib/i18n';
+import { formatBytes } from '../lib/update';
 
 /**
  * 设置 → 数据：自动备份与恢复、导出学习汇总（00 §3.7；M1 成功标准 §6：只有计数，用户看过后自己发给作者，不上报）。
  */
 const REASON: Record<string, string> = { auto: tl('自动'), manual: tl('手动'), before_reset: tl('重置前'), before_restore: tl('恢复前'), before_update: tl('更新前') };
 const fmtTime = (t: number) => new Date(t).toLocaleString(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-const fmtSize = (n: number) => n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+const fmtSize = (n: number) => formatBytes(Math.max(1024, n));
 
 async function invoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   const { invoke } = await import('@tauri-apps/api/core');
@@ -82,7 +85,18 @@ export function MediaCacheItem() {
     setBusy(true);
     try {
       const r = await rpc.call('system.clearMediaCache', {});
-      toast(r.freed_bytes > 0 ? tl('已清理电台音频缓存 · {v0}', { v0: fmtSize(r.freed_bytes) }) : tl('电台音频缓存已经是空的'));
+      const activePath = useAudio.getState().mediaPath;
+      if (activePath && r.removed_paths.includes(activePath)) useAudio.getState().close();
+      if (r.removed_paths.length > 0) useMediaDownloads.getState().clearCompleted();
+      if (r.freed_bytes > 0 && r.kept_files > 0) {
+        toast(tl('已清理电台音频缓存 · {v0}（已保留 {n} 个收藏单集）', { v0: fmtSize(r.freed_bytes), n: r.kept_files }));
+      } else if (r.freed_bytes > 0) {
+        toast(tl('已清理电台音频缓存 · {v0}', { v0: fmtSize(r.freed_bytes) }));
+      } else if (r.kept_files > 0) {
+        toast(tl('仅剩 {n} 个已收藏单集的本地音频，已自动保留', { n: r.kept_files }));
+      } else {
+        toast(tl('电台音频缓存已经是空的'));
+      }
       load();
     } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); }
     setBusy(false);
@@ -90,12 +104,15 @@ export function MediaCacheItem() {
 
   if (info && !info.supported) return null;
   const used = info ? (info.bytes > 0 ? `${fmtSize(info.bytes)}（${tl('{n} 个文件', { n: info.files })}）` : tl('0 MB')) : '—';
+  const status = info && info.favorite_files > 0
+    ? tl('当前占用：{used}（含 {n} 个已收藏受保护）', { used, n: info.favorite_files })
+    : tl('当前占用：{used}', { used });
 
   return (
     <SettingItem
       title={tl('电台音频缓存')}
-      tip={tl('单集音频自动缓存在本机（上限 2 GB）；清理仅删除音频文件，不影响逐字稿、生词与学习记录。')}
-      status={tl('当前占用：{used}', { used })}
+      tip={tl('单集音频下载后保存在本机（自动清理上限 2 GB），已收藏单集的音频会自动保留；清理缓存默认仅清理未收藏音频，不影响逐字稿、生词与学习记录。')}
+      status={status}
       control={<button className="btn sm danger" disabled={busy || !info || info.bytes === 0} onClick={() => void clear()}>{busy ? tl('清理中…') : tl('清理缓存')}</button>}
     />
   );

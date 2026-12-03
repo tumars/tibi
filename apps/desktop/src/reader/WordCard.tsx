@@ -28,6 +28,9 @@ export function WordCard({ word, sentenceId, anchor, right = innerWidth, onClose
   useEffect(() => {
     let current = true;
     alive.current = true;
+    setData(undefined);
+    setErr(undefined);
+    setStatus(undefined);
     setCtxm(undefined);
     rpc.call('terms.lookup', { text: word, sentence_id: sentenceId }).then(r => {
       if (!current) return; setData(r); setStatus(r.term?.status);
@@ -47,6 +50,15 @@ export function WordCard({ word, sentenceId, anchor, right = innerWidth, onClose
       e => { if (!alive.current) return; const i = errorInfo(e); setCtxm(i.code === 'model_unavailable' && !modelOk ? { state: 'nomodel' } : { state: 'err', text: i.message }); });
   };
 
+  const setS = async (s: Status) => {
+    // 生词只按用户标的来：没有记录的词，第一次标就建一条
+    const text = data?.term?.text ?? word;
+    // 用返回的原形更新阅读器（running 存成 run，阅读器按原形着色）
+    try { const r = await rpc.call('terms.mark', { text, status: s, sentence_id: sentenceId }); setStatus(r.term.status); setData(d => d && { ...d, term: r.term }); onStatus?.(r.term.text, r.term.status); } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); }
+  };
+  const setSRef = useRef(setS);
+  setSRef.current = setS;
+
   useEffect(() => {
     const onDown = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) onClose(); };
     const onKey = (e: KeyboardEvent) => {
@@ -54,20 +66,12 @@ export function WordCard({ word, sentenceId, anchor, right = innerWidth, onClose
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const t = e.target as HTMLElement | null;
       if (t && (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || t.isContentEditable)) return;
-      if (/^[0-5]$/.test(e.key)) void setS(Number(e.key) as Status);
+      if (/^[0-5]$/.test(e.key)) void setSRef.current(Number(e.key) as Status);
     };
     const timer = setTimeout(() => addEventListener('mousedown', onDown), 0);
     addEventListener('keydown', onKey);
     return () => { clearTimeout(timer); removeEventListener('mousedown', onDown); removeEventListener('keydown', onKey); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onClose, data]);
-
-  const setS = async (s: Status) => {
-    // 生词只按用户标的来：没有记录的词，第一次标就建一条
-    const text = data?.term?.text ?? word;
-    // 用返回的原形更新阅读器（running 存成 run，阅读器按原形着色）
-    try { const r = await rpc.call('terms.mark', { text, status: s, sentence_id: sentenceId }); setStatus(r.term.status); setData(d => d && { ...d, term: r.term }); onStatus?.(r.term.text, r.term.status); } catch (e) { toast(errorInfo(e).message, { kind: 'err' }); }
-  };
+  }, [onClose]);
 
   // 位置：优先放在词的下方，放不下就放上方；横向不越过正文列
   const W = 340, H = 300;

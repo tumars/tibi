@@ -138,7 +138,7 @@ describe('更新策略、冷却与版本变更检测', () => {
 describe('全局 useUpdate 状态机', () => {
   beforeEach(() => {
     stubStorage();
-    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {}, addEventListener: vi.fn(), removeEventListener: vi.fn() });
     invoke.mockReset();
   });
   afterEach(() => {
@@ -212,6 +212,21 @@ describe('全局 useUpdate 状态机', () => {
     expect(useUpdate.getState().phase).toBe('error');
     expect(useUpdate.getState().installerUrl).toBe('https://dl.ferecord.com/latest/Tibi_aarch64.dmg');
   });
+
+  it('已处于 ready 状态时轮询不再触发重复 check 或退避重试定时器', async () => {
+    vi.useFakeTimers();
+    try {
+      const { startUpdatePolling, useUpdate } = await import('../src/store/update');
+      useUpdate.getState().resetForTest();
+      useUpdate.setState({ phase: 'ready', version: '0.2.3' });
+      const stop = startUpdatePolling();
+      await vi.advanceTimersByTimeAsync(2 * 3600_000);
+      expect(invoke).not.toHaveBeenCalledWith('update_check');
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('App Store 分发', () => {
@@ -221,15 +236,14 @@ describe('App Store 分发', () => {
     vi.stubEnv('VITE_DISTRIBUTION', 'app-store');
     vi.resetModules();
     vi.useFakeTimers();
-    const { isAppStore, autoCheckOn: autoOn, startAutoUpdateCheck } = await import('../src/lib/update');
+    const { isAppStore, autoCheckOn: autoOn } = await import('../src/lib/update');
+    const { startUpdatePolling } = await import('../src/store/update');
     invoke.mockReset();
-    const found = vi.fn();
     expect(isAppStore).toBe(true);
     expect(autoOn()).toBe(false);
-    const stop = startAutoUpdateCheck(found);
+    const stop = startUpdatePolling();
     await vi.advanceTimersByTimeAsync(24 * 3600_000);
     expect(invoke).not.toHaveBeenCalled();
-    expect(found).not.toHaveBeenCalled();
     stop();
   });
 });

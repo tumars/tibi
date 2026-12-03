@@ -5,7 +5,7 @@ import { useNavigate } from 'react-router';
 import { Dictionary } from '../components/Dictionary';
 import { lang, setLang, tl } from '../lib/i18n';
 import { PRESETS, saveProvider, saveSiliconFlowBundle, storeSecret } from '../lib/providers';
-import { openLink } from '../settings/AuthorItems';
+import { openExternalLink } from '../lib/external';
 import { fmtAgo, fmtDate, STATUS_NAMES } from '../lib/util';
 import { errorInfo, isWeb, rpc } from '../rpc';
 import type { SyncStatus } from '../rpc/methods';
@@ -164,7 +164,7 @@ export function ModelPanel({ onDone }: { onDone: () => void }) {
     <input className="field" type="password" value={key} onChange={e => setKey(e.target.value)} placeholder={prov === 'siliconflow' ? tl('硅基流动 API Key (sk-…)') : 'DeepSeek API Key'} autoCapitalize="off" autoCorrect="off" />
     <button className="btn pri full" style={{ marginTop: 14 }} disabled={!key.trim() || busy} onClick={() => void save()}>{busy ? tl('正在连接…') : tl('保存并测试')}</button>
     <p className="note2" style={{ marginTop: 10 }}>
-      <a href={registerUrl} target="_blank" rel="noopener noreferrer" onClick={e => void openLink(e)}>{prov === 'siliconflow' ? tl('去注册硅基流动并获取 Key →') : tl('前往 DeepSeek 开放平台获取 Key →')}</a>
+      <a href={registerUrl} target="_blank" rel="noopener noreferrer" onClick={e => void openExternalLink(e)}>{prov === 'siliconflow' ? tl('去注册硅基流动并获取 Key →') : tl('前往 DeepSeek 开放平台获取 Key →')}</a>
     </p>
     <p className="note2">{tl('其他 OpenAI 兼容的服务在电脑上的 设置 → 模型 里添加。')}</p>
   </>;

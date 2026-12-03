@@ -58,8 +58,8 @@ describe('同步场景（08 §11）', () => {
       expect(rows[0]!.folder).toBe('科技');
     }
     expect((await B.db.get<{ etag: string | null }>("SELECT etag FROM feeds WHERE url = 'https://ex.com/feed.xml'"))!.etag).toBeNull();
-    // 内置源（2 个文章源 + 2 个电台源）两边 ID 一样，不会多出来
-    expect(Number((await B.db.get<{ n: number }>('SELECT count(*) AS n FROM feeds WHERE builtin = 1 AND deleted_at IS NULL'))!.n)).toBe(4);
+    // 内置源（2 个文章源；电台无默认订阅）两边 ID 一样，不会多出来
+    expect(Number((await B.db.get<{ n: number }>('SELECT count(*) AS n FROM feeds WHERE builtin = 1 AND deleted_at IS NULL'))!.n)).toBe(2);
   });
 
   it('离线各改同一个词：不同字段都留下，同一字段后改的赢', async () => {
@@ -306,5 +306,63 @@ describe('同步场景（08 §11）', () => {
     await C.eng.enable({ device_name: 'C' });
     const cVoa = await C.db.get<{ deleted_at: number | null }>("SELECT deleted_at FROM feeds WHERE id = 'builtin-pod-voa'");
     expect(cVoa?.deleted_at).toBe(tDel);
+  });
+
+  it('两端各建同一个词的卡片和复习记录，以及同日对话+thread_links，合并时不触发外键约束失败', async () => {
+    const files = new Map<string, Uint8Array>();
+    const A = await device('A', files), B = await device('B', files);
+    const t0 = Date.now() - 10 * 86_400_000;
+    const termA = uuidv7(t0), cardA = uuidv7(t0 + 1);
+    const termB = uuidv7(t0 + 100), cardB = uuidv7(t0 + 101);
+    await A.db.run("INSERT INTO terms(id, kind, text, text_display, status, status_source, in_wordbook, created_at, updated_at) VALUES (?, 'word', 'ephemeral', 'ephemeral', 1, 'user', 1, ?, ?)", [termA, t0, t0]);
+    await A.db.run('INSERT INTO cards(id, term_id, due, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', [cardA, termA, t0, t0, t0]);
+    await A.db.run("INSERT INTO review_logs(id, card_id, rating, card_type, state, due, stability, difficulty, elapsed_days, last_elapsed_days, scheduled_days, learning_steps, duration_ms, reviewed_at) VALUES (?, ?, 3, 'choice', 0, 0, 0, 0, 0, 0, 0, 0, 1000, ?)", [uuidv7(t0 + 1000), cardA, t0 + 1000]);
+
+    await B.db.run("INSERT INTO terms(id, kind, text, text_display, status, status_source, in_wordbook, created_at, updated_at) VALUES (?, 'word', 'ephemeral', 'ephemeral', 1, 'user', 1, ?, ?)", [termB, t0 + 100, t0 + 100]);
+    await B.db.run('INSERT INTO cards(id, term_id, due, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', [cardB, termB, t0 + 100, t0 + 100, t0 + 100]);
+    await B.db.run("INSERT INTO review_logs(id, card_id, rating, card_type, state, due, stability, difficulty, elapsed_days, last_elapsed_days, scheduled_days, learning_steps, duration_ms, reviewed_at) VALUES (?, ?, 4, 'choice', 0, 0, 0, 0, 0, 0, 0, 0, 1000, ?)", [uuidv7(t0 + 2000), cardB, t0 + 2000]);
+
+    // 两端各自建同一天的对话与 thread_links
+    const convA = uuidv7(t0 + 10), convB = uuidv7(t0 + 200);
+    await A.db.run("INSERT INTO conversations(id, kind, day, device, title, created_at, updated_at) VALUES (?, 'day', '2026-05-01', 'desktop', 'A', ?, ?)", [convA, t0, t0]);
+    await A.db.run("INSERT INTO thread_links(conversation_id, skill_id, trigger, created_at, updated_at) VALUES (?, 'tibi', 'user', ?, ?)", [convA, t0, t0]);
+    await B.db.run("INSERT INTO conversations(id, kind, day, device, title, created_at, updated_at) VALUES (?, 'day', '2026-05-01', 'desktop', 'B', ?, ?)", [convB, t0 + 200, t0 + 200]);
+    await B.db.run("INSERT INTO thread_links(conversation_id, skill_id, trigger, created_at, updated_at) VALUES (?, 'tibi', 'user', ?, ?)", [convB, t0 + 200, t0 + 200]);
+
+    await A.eng.enable({ device_name: 'A' });
+    await B.eng.enable({ device_name: 'B' });
+    await A.eng.sync();
+
+    for (const d of [A, B]) {
+      const cards = await d.db.all<{ id: string; reps: number }>('SELECT id, reps FROM cards');
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.reps).toBe(2);
+      const logs = await d.db.all<{ id: string }>('SELECT id FROM review_logs');
+      expect(logs).toHaveLength(2);
+      const convs = await d.db.all<{ id: string }>("SELECT id FROM conversations WHERE day = '2026-05-01'");
+      expect(convs).toHaveLength(1);
+      const links = await d.db.all<{ conversation_id: string }>('SELECT conversation_id FROM thread_links');
+      expect(links).toHaveLength(1);
+      expect(links[0]!.conversation_id).toBe(convs[0]!.id);
+    }
+  });
+
+  it('无新拉取时 pull 跳过重复写入设备文件', async () => {
+    const files = new Map<string, Uint8Array>();
+    let deviceWrites = 0;
+    const base = sync.memoryBackend(files);
+    const counted = {
+      ...base,
+      async write(path: string, data: Uint8Array) {
+        if (path.startsWith('devices/')) deviceWrites++;
+        return base.write(path, data);
+      },
+    };
+    const A = await device('A', files, counted);
+    await A.eng.enable({ device_name: 'A' });
+    const afterEnable = deviceWrites;
+    expect(afterEnable).toBeGreaterThanOrEqual(1);
+    await A.eng.sync();
+    expect(deviceWrites).toBe(afterEnable);
   });
 });

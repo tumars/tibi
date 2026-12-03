@@ -62,6 +62,8 @@ export interface PodcastPreviewEpisode {
   est_level?: string;
   document_id?: string;
   in_library?: boolean;
+  is_favorite?: boolean;
+  media_downloaded?: boolean;
 }
 
 export interface PodcastPreviewResult {
@@ -126,10 +128,15 @@ export async function previewPodcast(ctx: Ctx, url: string, limit = 8): Promise<
   const episodes: PodcastPreviewEpisode[] = [];
   for (const it of slice) {
     if (!it.audio_url) continue;
-    const doc = await ctx.db.get<{ id: string; shelved: number }>(
-      "SELECT id, shelved FROM documents WHERE source_type = 'podcast' AND (source_uri = ? OR media_url = ?) AND deleted_at IS NULL",
+    const doc = await ctx.db.get<{ id: string; shelved: number; is_favorite: number; media_path: string | null }>(
+      "SELECT id, shelved, is_favorite, media_path FROM documents WHERE source_type = 'podcast' AND (source_uri = ? OR media_url = ?) AND deleted_at IS NULL",
       [it.url, it.audio_url],
     );
+    let mediaDownloaded = !!doc?.media_path;
+    if (doc?.media_path && ctx.platform.mediaExists && !(await ctx.platform.mediaExists(doc.media_path))) {
+      await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE id = ?', [now(), doc.id]);
+      mediaDownloaded = false;
+    }
     const est_level = await estimateExcerptLevel(ctx, it.excerpt);
     episodes.push({
       guid: it.guid,
@@ -144,7 +151,7 @@ export async function previewPodcast(ctx: Ctx, url: string, limit = 8): Promise<
       ...(it.transcript_url ? { has_transcript: true } : {}),
       ...(it.artwork_url ? { artwork_url: it.artwork_url } : {}),
       ...(est_level ? { est_level } : {}),
-      ...(doc ? { document_id: doc.id, in_library: Number(doc.shelved) === 1 } : {}),
+      ...(doc ? { document_id: doc.id, in_library: Number(doc.shelved) === 1, is_favorite: Number(doc.is_favorite) === 1, media_downloaded: mediaDownloaded } : {}),
     });
   }
 

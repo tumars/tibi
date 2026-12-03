@@ -1,16 +1,16 @@
 {
   "notices": [
     {
-      "id": "release-0.2.3-macos",
+      "id": "release-0.2.4-macos",
       "message": {
-        "zh": "Tibi 0.2.3 已发布：升级自动更新体验，默认后台静默下载并在侧栏、菜单栏与托盘常驻提示一键重启更新，支持查看版本更新日志、跳过版本与三档更新策略。",
-        "en": "Tibi 0.2.3 is out: upgrades auto-updates with silent background downloads, persistent sidebar/menu/tray restart prompts, in-app release notes, skip-version support, and configurable update modes."
+        "zh": "Tibi 0.2.4 已发布：电台音频改为先下载后播放并展示实时下载进度与重试状态，新增电台单集收藏与缓存保护；初次安装不再预置默认电台，直接从「发现电台」按需挑选。",
+        "en": "Tibi 0.2.4 is out: podcast episodes now show a download button with live progress and retry states before playback, adds starred episodes with cache protection, and starts with an empty radio list so you can pick shows directly from Discover."
       },
       "platforms": [
         "macos"
       ],
-      "below": "0.2.3",
-      "until": "2026-12-26",
+      "below": "0.2.4",
+      "until": "2027-01-03",
       "url": "tibi://settings?sec=about",
       "label": {
         "zh": "去更新",

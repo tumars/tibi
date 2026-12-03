@@ -1,12 +1,20 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle, ArrowUpCircle, CheckCircle2, Download, Loader2, RotateCw, Sparkles, X } from 'lucide-react';
+import type { MouseEvent } from 'react';
 import { Alert } from './ui';
+import { openExternalLink, openExternalSafe } from '../lib/external';
 import { tl } from '../lib/i18n';
 import { Markdown } from '../lib/md';
 import { DOWNLOAD_PAGE_URL, formatBytes, isAppStore } from '../lib/update';
 import { isTauri } from '../rpc';
-import { openLink } from '../settings/AuthorItems';
 import { useUpdate } from '../store/update';
+
+const handleNotesClick = (e: MouseEvent<HTMLDivElement>) => {
+  const a = (e.target as HTMLElement).closest('a[href^="http"]') as HTMLAnchorElement | null;
+  if (!a) return;
+  e.preventDefault();
+  void openExternalSafe(a.href);
+};
 
 const ACTIVE_PHASES = new Set(['available', 'downloading', 'ready', 'backing_up', 'installing', 'backup_failed', 'error']);
 
@@ -85,7 +93,7 @@ export function UpdateModal() {
   const s = useUpdate();
 
   const manualLink = (url: string, label: string, primary = false) => (
-    <a className={`btn sm${primary ? ' pri' : ''}`} href={url} target="_blank" rel="noopener noreferrer" onClick={e => void openLink(e)}>
+    <a className={`btn sm${primary ? ' pri' : ''}`} href={url} target="_blank" rel="noopener noreferrer" onClick={e => void openExternalLink(e)}>
       {label}
     </a>
   );
@@ -105,7 +113,7 @@ export function UpdateModal() {
               <button type="button" className="ibtn" aria-label={tl('关闭')} onClick={s.closeWhatsNew}><X size={15} /></button>
             </div>
             {s.whatsNew.notes && (
-              <div className="upd-notes"><Markdown text={s.whatsNew.notes} /></div>
+              <div className="upd-notes" onClick={handleNotesClick}><Markdown text={s.whatsNew.notes} /></div>
             )}
             <div className="acts">
               <button type="button" className="btn pri sm" onClick={s.closeWhatsNew}>{tl('知道了')}</button>
@@ -212,7 +220,7 @@ export function UpdateModal() {
           )}
 
           {s.notes && s.phase !== 'latest' && (
-            <div className="upd-notes"><Markdown text={s.notes} /></div>
+            <div className="upd-notes" onClick={handleNotesClick}><Markdown text={s.notes} /></div>
           )}
 
           {progressText && (

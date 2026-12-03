@@ -2,9 +2,13 @@
 // 用法：node scripts/sidecar.mjs [--target <rust triple>] [--out <dir>]
 //   默认 target = 本机；out = ../../apps/desktop/src-tauri/binaries；文件名 tibi-core-<triple>[.exe]（Tauri externalBin 的约定）
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { copyFileSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { checkHostBun, smokeTestSidecar } from './sidecar-verify.mjs';
+
+const pkgDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const distDir = join(pkgDir, 'dist');
 
 const TRIPLES = {
   'x86_64-unknown-linux-gnu': 'bun-linux-x64',
@@ -25,12 +29,12 @@ if (!bunTarget) { console.error(`不支持的 target：${triple}`); process.exit
 const { version: bunVersion, bunPath } = checkHostBun();
 console.log(`bun ${bunVersion}${bunPath ? ` (${bunPath})` : ''}`);
 
-const outDir = resolve(arg('out') ?? '../../apps/desktop/src-tauri/binaries');
+const outDir = resolve(arg('out') ?? join(pkgDir, '../../apps/desktop/src-tauri/binaries'));
 mkdirSync(outDir, { recursive: true });
 const outfile = join(outDir, `tibi-core-${triple}${triple.includes('windows') ? '.exe' : ''}`);
 
-execFileSync(process.execPath, ['build.mjs'], { stdio: 'inherit' });
-execFileSync('bun', ['build', '--compile', `--target=${bunTarget}`, '--minify', 'dist/tibi-core.js', '--outfile', outfile], { stdio: 'inherit' });
+execFileSync(process.execPath, [join(pkgDir, 'build.mjs')], { cwd: pkgDir, stdio: 'inherit' });
+execFileSync('bun', ['build', '--compile', `--target=${bunTarget}`, '--minify', join(distDir, 'tibi-core.js'), '--outfile', outfile], { cwd: pkgDir, stdio: 'inherit' });
 // macOS 上 bun --compile 写入 __BUN 段会使原 ad-hoc 签名失效；补一次 ad-hoc 签名，保证本地运行与冒烟测试不被系统 SIGKILL。
 // 正式发布时 Developer ID / App Store 签名会覆盖这里的临时签名。
 if (process.platform === 'darwin' && triple.includes('apple-darwin')) {
@@ -43,7 +47,8 @@ if (triple === hostTriple()) {
 } else {
   console.log(`sidecar → ${outfile}（跨平台目标，跳过本机冒烟）`);
 }
-// OCR：tesseract 的 worker 和 wasm 放进 binaries/ocr/，tauri.conf 的 bundle.resources 把它带进安装包（壳用 TIBI_RESOURCE_DIR 告诉 Core）
+// OCR：tesseract 的 worker 和 wasm 放进 binaries/ocr/，先清掉旧文件再拷贝，避免非 LSTM 旧 wasm 残留进安装包
 const ocrDir = join(outDir, 'ocr'); mkdirSync(ocrDir, { recursive: true });
-for (const f of readdirSync('dist').filter(f => f === 'tesseract-worker.cjs' || f.endsWith('.wasm'))) copyFileSync(join('dist', f), join(ocrDir, f));
+for (const old of readdirSync(ocrDir).filter(f => f === 'tesseract-worker.cjs' || f.endsWith('.wasm'))) rmSync(join(ocrDir, old), { force: true });
+for (const f of readdirSync(distDir).filter(f => f === 'tesseract-worker.cjs' || f.endsWith('.wasm'))) copyFileSync(join(distDir, f), join(ocrDir, f));
 console.log(`ocr → ${ocrDir}`);

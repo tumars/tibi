@@ -2,11 +2,8 @@ import { SettingItem } from '../components/ui';
 import { openExternalLink } from '../lib/external';
 import { tl } from '../lib/i18n';
 
-// 这些地址同时写在 capabilities/default.json 的 opener:allow-open-url 里（mailto 走 mailto:*），改这里要一起改
+// 这些地址经 capabilities/default.json 的 opener:allow-open-url 白名单打开
 const LINKS = [['Twitter', 'https://x.com/Tumars'], ['GitHub', 'https://github.com/tumars'], [tl('个人站点'), 'https://www.ferecord.com/'], [tl('邮箱'), 'mailto:menghui9898@gmail.com']] as const;
-
-/** WebView 里 target="_blank" 打不开，桌面端交给系统浏览器；地址要在 capabilities 的白名单里 */
-export const openLink = openExternalLink;
 
 /** 设置 → 关于：作者 */
 export function AuthorItems() {
@@ -14,7 +11,7 @@ export function AuthorItems() {
     <SettingItem
       title="Tumars"
       status={tl('90 后程序员')}
-      control={<>{LINKS.map(([label, url]) => <a key={url} className="btn sm" href={url} target="_blank" rel="noopener noreferrer" onClick={e => void openLink(e)}>{label}</a>)}</>}
+      control={<>{LINKS.map(([label, url]) => <a key={url} className="btn sm" href={url} target="_blank" rel="noopener noreferrer" onClick={e => void openExternalLink(e)}>{label}</a>)}</>}
     />
   );
 }

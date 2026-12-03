@@ -2,6 +2,7 @@ import { Type } from '@sinclair/typebox';
 import { j } from '../db/driver.js';
 import { method, type Ctx, type MethodMap } from '../rpc/define.js';
 import { TibiError, type SyncBackendCfg, type SyncStatus } from '../types.js';
+import { isBlockedHostname } from '../web/url.js';
 import { SyncError, webdavBackend, type SyncBackend } from './backend.js';
 import { SyncEngine } from './engine.js';
 
@@ -24,7 +25,11 @@ function enqueueSync<T>(fn: () => Promise<T>): Promise<T> {
 
 async function backendFor(ctx: Ctx, cfg: BackendCfg): Promise<SyncBackend> {
   if (cfg.kind === 'webdav') {
-    if (!/^https:\/\//i.test(cfg.url) && !/^http:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(cfg.url)) throw new TibiError('invalid_params', 'WebDAV 地址要用 https://（局域网地址可以用 http://）');
+    let u: URL;
+    try { u = new URL(cfg.url); } catch { throw new TibiError('invalid_params', 'WebDAV 地址要用 https://（局域网地址可以用 http://）'); }
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isBlockedHostname(u.hostname))) {
+      throw new TibiError('invalid_params', 'WebDAV 地址要用 https://（局域网地址可以用 http://）');
+    }
     const password = await ctx.platform.getSecret(cfg.password_ref);
     if (!password) throw new SyncError('auth', 'WebDAV 登录失败。检查账号和应用密码。');
     return webdavBackend({ url: cfg.url, user: cfg.user, password });

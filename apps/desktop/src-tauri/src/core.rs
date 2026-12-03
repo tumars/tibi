@@ -38,13 +38,7 @@ fn core_exited_error(id: u64, reason: &str) -> Value {
 fn format_exit_reason(tail: &[String]) -> String {
     let picked = tail
         .iter()
-        .find(|line| {
-            line.starts_with("TypeError:")
-                || line.starts_with("Error:")
-                || line.starts_with("ReferenceError:")
-                || line.starts_with("SyntaxError:")
-                || line.contains("Error:")
-        })
+        .find(|line| line.contains("Error:"))
         .or_else(|| tail.last());
     match picked {
         Some(line) => {
@@ -60,18 +54,21 @@ fn format_exit_reason(tail: &[String]) -> String {
     }
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, (u64, mpsc::Sender<Value>)>>>;
+#[derive(Default)]
+struct CoreState {
+    child: Option<Child>,
+    pending: HashMap<u64, (u64, mpsc::Sender<Value>)>,
+    started_at: Option<Instant>,
+    generation: u64,
+    exit_reason: Option<String>,
+    fatal_db_error: Option<String>,
+}
 
 pub struct CoreProcess {
     lifecycle: Mutex<()>,
-    child: Arc<Mutex<Option<Child>>>,
+    state: Arc<Mutex<CoreState>>,
     stdin: Arc<Mutex<Option<(u64, std::process::ChildStdin)>>>,
-    pending: PendingMap,
     seq: AtomicU64,
-    started_at: Mutex<Instant>,
-    generation: Arc<Mutex<u64>>,
-    exit_reason: Arc<Mutex<Option<String>>>,
-    fatal_db_error: Mutex<Option<String>>,
     app: AppHandle,
 }
 
@@ -79,14 +76,9 @@ impl CoreProcess {
     pub fn new(app: AppHandle) -> Self {
         Self {
             lifecycle: Mutex::new(()),
-            child: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(CoreState::default())),
             stdin: Arc::new(Mutex::new(None)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
             seq: AtomicU64::new(1),
-            started_at: Mutex::new(Instant::now()),
-            generation: Arc::new(Mutex::new(0)),
-            exit_reason: Arc::new(Mutex::new(None)),
-            fatal_db_error: Mutex::new(None),
             app,
         }
     }
@@ -157,15 +149,15 @@ impl CoreProcess {
     }
 
     fn start_locked(&self) -> Result<(), String> {
-        if let Some(fatal) = lock_or_recover(&self.fatal_db_error).clone() {
-            *lock_or_recover(&self.exit_reason) = Some(fatal.clone());
-            return Err(fatal);
-        }
         let gen = {
-            let mut g = lock_or_recover(&self.generation);
-            *g += 1;
-            *lock_or_recover(&self.exit_reason) = None;
-            *g
+            let mut st = lock_or_recover(&self.state);
+            if let Some(fatal) = st.fatal_db_error.clone() {
+                st.exit_reason = Some(fatal.clone());
+                return Err(fatal);
+            }
+            st.generation += 1;
+            st.exit_reason = None;
+            st.generation
         };
         let mut cmd = self.command()?;
         cmd.arg("--stdio").arg("--db").arg(self.db_path());
@@ -189,7 +181,7 @@ impl CoreProcess {
             Ok(c) => c,
             Err(e) => {
                 let msg = format!("启动 Tibi Core 失败：{e}");
-                *lock_or_recover(&self.exit_reason) = Some(msg.clone());
+                lock_or_recover(&self.state).exit_reason = Some(msg.clone());
                 return Err(msg);
             }
         };
@@ -197,8 +189,11 @@ impl CoreProcess {
         let stdin = child.stdin.take().ok_or("拿不到 Core 的 stdin")?;
         let stderr = child.stderr.take().ok_or("拿不到 Core 的 stderr")?;
         *lock_or_recover(&self.stdin) = Some((gen, stdin));
-        *lock_or_recover(&self.child) = Some(child);
-        *lock_or_recover(&self.started_at) = Instant::now();
+        {
+            let mut st = lock_or_recover(&self.state);
+            st.child = Some(child);
+            st.started_at = Some(Instant::now());
+        }
 
         // 捕获 stderr 到应用数据目录 core.log，并保留最后若干行，方便崩溃时立刻告诉界面原因
         let log_path = self.log_path();
@@ -224,10 +219,7 @@ impl CoreProcess {
             tail.into_iter().collect::<Vec<_>>()
         });
 
-        let pending = self.pending.clone();
-        let generation = self.generation.clone();
-        let exit_reason = self.exit_reason.clone();
-        let child_slot = self.child.clone();
+        let state = self.state.clone();
         let stdin_slot = self.stdin.clone();
         let app = self.app.clone();
         std::thread::spawn(move || {
@@ -254,7 +246,13 @@ impl CoreProcess {
                         let r = v.get("params").and_then(|p| p.get("ref")).and_then(Value::as_str).unwrap_or("").to_string();
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn_blocking(move || {
-                            let secret = crate::keys::get(&r).ok().flatten();
+                            let secret = match crate::keys::get(&r) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    log::warn!("读取密钥 {r} 失败：{e}");
+                                    None
+                                }
+                            };
                             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "secret": secret } });
                             if let Some(core) = app_clone.try_state::<Arc<CoreProcess>>() {
                                 let _ = core.write_line_for_gen(gen, &reply.to_string());
@@ -265,9 +263,9 @@ impl CoreProcess {
                     None => {
                         if let Some(id) = v.get("id").and_then(Value::as_u64) {
                             let matched = {
-                                let mut map = lock_or_recover(&pending);
-                                if map.get(&id).is_some_and(|(req_gen, _)| *req_gen == gen) {
-                                    map.remove(&id).map(|(_, tx)| tx)
+                                let mut st = lock_or_recover(&state);
+                                if st.pending.get(&id).is_some_and(|(req_gen, _)| *req_gen == gen) {
+                                    st.pending.remove(&id).map(|(_, tx)| tx)
                                 } else {
                                     None
                                 }
@@ -280,20 +278,20 @@ impl CoreProcess {
                 }
             }
             let tail = stderr_handle.join().unwrap_or_default();
-            // 按严格单向清理，绝不在持有一把锁时回取另一把锁（generation -> child -> exit_reason -> pending；stdin 单独带代次清理）
+            // 单锁原子更新状态并在锁外等待子进程与清理 stdin
             let exited_child = {
-                let g = lock_or_recover(&generation);
-                if *g != gen {
+                let mut st = lock_or_recover(&state);
+                if st.generation != gen {
                     return;
                 }
-                let c = lock_or_recover(&child_slot).take();
+                let c = st.child.take();
+                st.started_at = None;
                 let reason = format_exit_reason(&tail);
                 log::warn!("Tibi Core 已退出：{reason}");
-                *lock_or_recover(&exit_reason) = Some(reason.clone());
-                let mut map = lock_or_recover(&pending);
-                let ids: Vec<u64> = map.iter().filter(|(_, (rg, _))| *rg == gen).map(|(id, _)| *id).collect();
+                st.exit_reason = Some(reason.clone());
+                let ids: Vec<u64> = st.pending.iter().filter(|(_, (rg, _))| *rg == gen).map(|(id, _)| *id).collect();
                 for id in ids {
-                    if let Some((_, tx)) = map.remove(&id) {
+                    if let Some((_, tx)) = st.pending.remove(&id) {
                         let _ = tx.send(core_exited_error(id, &reason));
                     }
                 }
@@ -314,7 +312,7 @@ impl CoreProcess {
     }
 
     fn write_line_for_gen(&self, expected_gen: u64, line: &str) -> bool {
-        // 仅锁 stdin，并在管线内直接比对代次元组，彻底消除与 generation 锁的锁序反转
+        // 仅锁 stdin，并在管线内直接比对代次元组，彻底消除与状态锁的锁序反转
         let mut guard = lock_or_recover(&self.stdin);
         let Some((stdin_gen, stdin)) = guard.as_mut() else {
             return false;
@@ -332,34 +330,33 @@ impl CoreProcess {
     /// 发请求并等响应（阻塞，调用方放在 spawn_blocking 里）
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Value {
         let id = self.seq.fetch_add(1, Ordering::SeqCst);
-        let gen = *lock_or_recover(&self.generation);
-        if let Some(reason) = lock_or_recover(&self.exit_reason).clone() {
-            return core_exited_error(id, &reason);
-        }
         let (tx, rx) = mpsc::channel();
-        {
-            let cur_gen = *lock_or_recover(&self.generation);
-            if cur_gen != gen || gen == 0 {
+        let gen = {
+            let mut st = lock_or_recover(&self.state);
+            if let Some(reason) = &st.exit_reason {
+                return core_exited_error(id, reason);
+            }
+            if st.generation == 0 {
                 return core_exited_error(id, "Tibi Core 正在重启");
             }
-            lock_or_recover(&self.pending).insert(id, (gen, tx));
-        }
-        if let Some(reason) = lock_or_recover(&self.exit_reason).clone() {
-            lock_or_recover(&self.pending).remove(&id);
-            return core_exited_error(id, &reason);
-        }
+            let g = st.generation;
+            st.pending.insert(id, (g, tx));
+            g
+        };
         let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if !self.write_line_for_gen(gen, &req.to_string()) {
-            lock_or_recover(&self.pending).remove(&id);
-            let reason = lock_or_recover(&self.exit_reason).clone().unwrap_or_else(|| "Tibi Core 已退出".to_string());
+            let mut st = lock_or_recover(&self.state);
+            st.pending.remove(&id);
+            let reason = st.exit_reason.clone().unwrap_or_else(|| "Tibi Core 已退出".to_string());
             return core_exited_error(id, &reason);
         }
         match rx.recv_timeout(timeout) {
             Ok(v) => v,
             Err(_) => {
-                lock_or_recover(&self.pending).remove(&id);
-                if let Some(reason) = lock_or_recover(&self.exit_reason).clone() {
-                    return core_exited_error(id, &reason);
+                let mut st = lock_or_recover(&self.state);
+                st.pending.remove(&id);
+                if let Some(reason) = &st.exit_reason {
+                    return core_exited_error(id, reason);
                 }
                 json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "Tibi Core 没有回应", "data": { "code": "busy" } } })
             }
@@ -367,10 +364,14 @@ impl CoreProcess {
     }
 
     pub fn status(&self) -> Value {
-        let pid = lock_or_recover(&self.child).as_ref().map(|c| c.id()).unwrap_or(0);
-        let uptime = lock_or_recover(&self.started_at).elapsed().as_millis() as u64;
-        let error = lock_or_recover(&self.exit_reason).clone();
-        json!({ "pid": pid, "uptime_ms": uptime, "error": error })
+        let st = lock_or_recover(&self.state);
+        let pid = st.child.as_ref().map(|c| c.id()).unwrap_or(0);
+        let uptime = if pid != 0 {
+            st.started_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0)
+        } else {
+            0
+        };
+        json!({ "pid": pid, "uptime_ms": uptime, "error": st.exit_reason })
     }
 
     pub fn restart(&self) -> Result<(), String> {
@@ -384,11 +385,6 @@ impl CoreProcess {
         self.stop_locked();
     }
 
-    pub fn set_fatal_db_error(&self, msg: String) {
-        *lock_or_recover(&self.fatal_db_error) = Some(msg.clone());
-        *lock_or_recover(&self.exit_reason) = Some(msg);
-    }
-
     /// 独占 Core 生命周期执行停机替换（如恢复备份）：`Err((fatal, msg))` 中 `fatal == true` 表示新旧状态可能不兼容，不再自动重启。
     pub fn replace_db<F>(&self, f: F) -> Result<(), String>
     where
@@ -400,8 +396,9 @@ impl CoreProcess {
             Ok(()) => self.start_locked(),
             Err((fatal, e)) => {
                 if fatal {
-                    *lock_or_recover(&self.fatal_db_error) = Some(e.clone());
-                    *lock_or_recover(&self.exit_reason) = Some(e.clone());
+                    let mut st = lock_or_recover(&self.state);
+                    st.fatal_db_error = Some(e.clone());
+                    st.exit_reason = Some(e.clone());
                 } else {
                     let _ = self.start_locked();
                 }
@@ -412,17 +409,33 @@ impl CoreProcess {
 
     fn stop_locked(&self) {
         let prev_child = {
-            let mut g = lock_or_recover(&self.generation);
-            *g += 1;
-            lock_or_recover(&self.child).take()
+            let mut st = lock_or_recover(&self.state);
+            st.generation += 1;
+            st.started_at = None;
+            for (id, (_, tx)) in st.pending.drain() {
+                let _ = tx.send(core_exited_error(id, "Tibi Core 已停止"));
+            }
+            st.child.take()
         };
-        if let Some(mut c) = prev_child {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        // 先关 stdin 让 sidecar 收到 EOF 自行收尾并 checkpoint WAL，最多等 500ms 再强杀
         *lock_or_recover(&self.stdin) = None;
-        for (id, (_, tx)) in lock_or_recover(&self.pending).drain() {
-            let _ = tx.send(core_exited_error(id, "Tibi Core 已停止"));
+        if let Some(mut c) = prev_child {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                match c.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+                    Err(_) => break,
+                }
+            }
+            if !exited {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
     }
 }

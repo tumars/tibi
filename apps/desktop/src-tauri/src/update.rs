@@ -7,11 +7,10 @@
 //! 3. `update_install`：优先读取已验签缓存（缺失则现场下载）→ 备份 → 停 Core → 安装 → 清理缓存并重启。
 
 use crate::core::CoreProcess;
-use crate::lock_or_recover;
+use crate::fs_util;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -28,28 +27,9 @@ struct Staged {
     cache_path: Option<PathBuf>,
 }
 
+/// 单把异步互斥锁同时串行化 check / download / install，彻底消除检查与下载之间的竞态
 #[derive(Default)]
-pub struct Pending {
-    staged: Mutex<Option<Staged>>,
-    busy: AtomicBool,
-}
-
-struct BusyGuard<'a>(&'a AtomicBool);
-
-impl<'a> BusyGuard<'a> {
-    fn acquire(flag: &'a AtomicBool) -> Result<Self, String> {
-        if flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return Err("正在处理更新，请稍候".into());
-        }
-        Ok(Self(flag))
-    }
-}
-
-impl Drop for BusyGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
+pub struct Pending(tauri::async_runtime::Mutex<Option<Staged>>);
 
 /// 版本号清洗成安全文件名片段，防止路径穿越
 fn sanitize_version(version: &str) -> String {
@@ -72,22 +52,10 @@ fn package_path_in(dir: &Path, version: &str) -> PathBuf {
 
 /// 原子写入更新包到缓存目录
 fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写入更新缓存失败：{e}"));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("保存更新缓存失败：{e}"));
-    }
-    Ok(())
+    fs_util::write_atomic(path, bytes, false).map_err(|e| format!("保存更新缓存失败：{e}"))
 }
 
-/// 清理缓存目录下除 `keep` 以外的旧更新包和残留 `.tmp` 文件
+/// 清理缓存目录下除 `keep` 以外的旧更新包和残留临时文件
 fn prune_cache_dir(dir: &Path, keep: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -114,7 +82,7 @@ pub fn cleanup_stale_cache(app: &AppHandle) {
         }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         // 清理临时文件与当前已安装版本的安装包；若已有更新版本的完整缓存则保留，待 update_check 验签复用
-        if name.contains(".tmp.") || p == current_file {
+        if name.contains(".tibi-tmp.") || name.contains(".tmp.") || p == current_file {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -153,9 +121,7 @@ fn format_install_issue_error(issue: &str) -> String {
 
 #[tauri::command]
 pub async fn update_check(app: AppHandle, pending: State<'_, Pending>) -> Result<Value, String> {
-    if pending.busy.load(Ordering::SeqCst) {
-        return Err("正在下载或安装更新，请稍候".into());
-    }
+    let mut slot = pending.0.try_lock().map_err(|_| "正在下载或安装更新，请稍候".to_string())?;
     // 超时只管检查，不管下载：分发源不可用时及时返回错误，而插件默认不设超时
     let updater = app.updater_builder().timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
     let update = updater.check().await.map_err(|e| e.to_string())?;
@@ -163,8 +129,9 @@ pub async fn update_check(app: AppHandle, pending: State<'_, Pending>) -> Result
     let current_version = app.package_info().version.to_string();
 
     let Some(u) = update else {
-        prune_cache_dir(&dir, None);
-        *lock_or_recover(&pending.staged) = None;
+        let dir_for_prune = dir.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || prune_cache_dir(&dir_for_prune, None)).await;
+        *slot = None;
         return Ok(json!({
             "available": false,
             "currentVersion": current_version,
@@ -172,19 +139,24 @@ pub async fn update_check(app: AppHandle, pending: State<'_, Pending>) -> Result
     };
 
     let target_path = package_path_in(&dir, &u.version);
-    let cached_valid = match std::fs::read(&target_path) {
-        Ok(bytes) => {
-            if u.verify(&bytes).is_ok() {
-                true
-            } else {
-                let _ = std::fs::remove_file(&target_path);
-                false
+    let (u, cache_path) = tauri::async_runtime::spawn_blocking(move || {
+        let cached_valid = match std::fs::read(&target_path) {
+            Ok(bytes) => {
+                if u.verify(&bytes).is_ok() {
+                    true
+                } else {
+                    let _ = std::fs::remove_file(&target_path);
+                    false
+                }
             }
-        }
-        Err(_) => false,
-    };
-    let cache_path = if cached_valid { Some(target_path) } else { None };
-    prune_cache_dir(&dir, cache_path.as_deref());
+            Err(_) => false,
+        };
+        let cache_path = cached_valid.then_some(target_path);
+        prune_cache_dir(&dir, cache_path.as_deref());
+        (u, cache_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     let date = u.date.map(|d| d.date().to_string());
     let info = json!({
@@ -197,7 +169,7 @@ pub async fn update_check(app: AppHandle, pending: State<'_, Pending>) -> Result
         "installIssue": install_location_issue(),
         "platform": std::env::consts::OS,
     });
-    *lock_or_recover(&pending.staged) = Some(Staged { update: u, cache_path });
+    *slot = Some(Staged { update: u, cache_path });
     Ok(info)
 }
 
@@ -250,41 +222,69 @@ async fn download_verified(app: &AppHandle, update: &Update) -> Result<Vec<u8>, 
 /// 阶段 1：后台下载并验签，落盘缓存（不中断当前使用，也不常驻内存）
 #[tauri::command]
 pub async fn update_download(app: AppHandle, pending: State<'_, Pending>) -> Result<Value, String> {
-    let _guard = BusyGuard::acquire(&pending.busy)?;
-    let Staged { update, cache_path } = lock_or_recover(&pending.staged).take().ok_or("先检查更新")?;
+    let mut slot = pending.0.try_lock().map_err(|_| "正在处理更新，请稍候".to_string())?;
+    let mut staged = slot.take().ok_or("先检查更新")?;
 
     // 已有通过验签的本地缓存，直接就绪
-    if let Some(ref path) = cache_path {
-        if let Ok(bytes) = std::fs::read(path) {
-            if update.verify(&bytes).is_ok() {
-                let version = update.version.clone();
-                *lock_or_recover(&pending.staged) = Some(Staged { update, cache_path });
-                return Ok(json!({ "version": version, "downloaded": true }));
+    if let Some(path) = staged.cache_path.take() {
+        let (st, ok) = tauri::async_runtime::spawn_blocking(move || {
+            let valid = std::fs::read(&path)
+                .ok()
+                .is_some_and(|bytes| st_verify(&st_ref(&staged.update), &bytes));
+            if !valid {
+                let _ = std::fs::remove_file(&path);
             }
+            (staged, valid.then_some(path))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        staged = st;
+        if let Some(valid_path) = ok {
+            let version = staged.update.version.clone();
+            staged.cache_path = Some(valid_path);
+            *slot = Some(staged);
+            return Ok(json!({ "version": version, "downloaded": true }));
         }
-        let _ = std::fs::remove_file(path);
     }
 
-    let bytes = match download_verified(&app, &update).await {
+    let bytes = match download_verified(&app, &staged.update).await {
         Ok(b) => b,
         Err(e) => {
-            *lock_or_recover(&pending.staged) = Some(Staged { update, cache_path: None });
+            *slot = Some(staged);
             return Err(e);
         }
     };
 
     let dir = cache_dir(&app);
-    let path = package_path_in(&dir, &update.version);
-    if let Err(e) = write_cache_atomic(&path, &bytes) {
-        *lock_or_recover(&pending.staged) = Some(Staged { update, cache_path: None });
+    let path = package_path_in(&dir, &staged.update.version);
+    let path_for_write = path.clone();
+    let dir_for_prune = dir.clone();
+    let write_res = tauri::async_runtime::spawn_blocking(move || {
+        write_cache_atomic(&path_for_write, &bytes)?;
+        drop(bytes);
+        prune_cache_dir(&dir_for_prune, Some(&path_for_write));
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Err(e) = write_res {
+        *slot = Some(staged);
         return Err(e);
     }
-    drop(bytes);
-    prune_cache_dir(&dir, Some(&path));
 
-    let version = update.version.clone();
-    *lock_or_recover(&pending.staged) = Some(Staged { update, cache_path: Some(path) });
+    let version = staged.update.version.clone();
+    staged.cache_path = Some(path);
+    *slot = Some(staged);
     Ok(json!({ "version": version, "downloaded": true }))
+}
+
+fn st_ref(u: &Update) -> &Update {
+    u
+}
+
+fn st_verify(u: &Update, bytes: &[u8]) -> bool {
+    u.verify(bytes).is_ok()
 }
 
 /// 阶段 2：使用已验签缓存（如缺失则下载）→ 备份 → 停 Core → 安装 → 清理缓存并重启。
@@ -292,40 +292,62 @@ pub async fn update_download(app: AppHandle, pending: State<'_, Pending>) -> Res
 /// 备份失败时不停 Core、不安装，把决定交给用户；用户确认后带 skip_backup 再调（复用本地缓存包，不用重下）。
 #[tauri::command]
 pub async fn update_install(app: AppHandle, pending: State<'_, Pending>, skip_backup: Option<bool>) -> Result<(), String> {
-    let _guard = BusyGuard::acquire(&pending.busy)?;
+    let mut slot = pending.0.try_lock().map_err(|_| "正在处理更新，请稍候".to_string())?;
     if let Some(issue) = install_location_issue() {
         return Err(format_install_issue_error(issue));
     }
 
-    let Staged { update, mut cache_path } = lock_or_recover(&pending.staged).take().ok_or("先检查更新")?;
+    let mut staged = slot.take().ok_or("先检查更新")?;
 
-    let cached_bytes = cache_path.as_ref().and_then(|path| {
-        let bytes = std::fs::read(path).ok()?;
-        if update.verify(&bytes).is_ok() {
+    let cached_bytes = if let Some(path) = staged.cache_path.take() {
+        let (st, got) = tauri::async_runtime::spawn_blocking(move || {
+            let res = std::fs::read(&path).ok().and_then(|bytes| {
+                if staged.update.verify(&bytes).is_ok() {
+                    Some((bytes, path.clone()))
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                    None
+                }
+            });
+            (staged, res)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        staged = st;
+        if let Some((bytes, path)) = got {
+            staged.cache_path = Some(path);
             Some(bytes)
         } else {
-            let _ = std::fs::remove_file(path);
             None
         }
-    });
+    } else {
+        None
+    };
 
     let bytes = match cached_bytes {
         Some(b) => b,
         None => {
-            cache_path = None;
-            let downloaded = match download_verified(&app, &update).await {
+            let downloaded = match download_verified(&app, &staged.update).await {
                 Ok(b) => b,
                 Err(e) => {
-                    *lock_or_recover(&pending.staged) = Some(Staged { update, cache_path: None });
+                    *slot = Some(staged);
                     return Err(e);
                 }
             };
             let dir = cache_dir(&app);
-            let path = package_path_in(&dir, &update.version);
-            if write_cache_atomic(&path, &downloaded).is_ok() {
-                prune_cache_dir(&dir, Some(&path));
-                cache_path = Some(path);
-            }
+            let path = package_path_in(&dir, &staged.update.version);
+            let (downloaded, saved_path) = tauri::async_runtime::spawn_blocking(move || {
+                let saved = if write_cache_atomic(&path, &downloaded).is_ok() {
+                    prune_cache_dir(&dir, Some(&path));
+                    Some(path)
+                } else {
+                    None
+                };
+                (downloaded, saved)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            staged.cache_path = saved_path;
             downloaded
         }
     };
@@ -339,20 +361,33 @@ pub async fn update_install(app: AppHandle, pending: State<'_, Pending>, skip_ba
             log::warn!("更新前备份失败：{reason}");
             // 释放 bytes 内存，只保留磁盘缓存路径供用户跳过备份后重试
             drop(bytes);
-            *lock_or_recover(&pending.staged) = Some(Staged { update, cache_path });
+            *slot = Some(staged);
             return Err(format!("{BACKUP_FAILED}{reason}"));
         }
     }
 
     let _ = app.emit("update_progress", json!({ "stage": "installing" }));
-    core.stop();
-    if let Err(e) = update.install(&bytes) {
-        let _ = core.restart();
-        *lock_or_recover(&pending.staged) = Some(Staged { update, cache_path });
-        return Err(e.to_string());
-    }
-    if let Some(path) = cache_path {
-        let _ = std::fs::remove_file(path);
+    let install_res = tauri::async_runtime::spawn_blocking(move || {
+        core.stop();
+        match staged.update.install(&bytes) {
+            Ok(()) => {
+                if let Some(path) = staged.cache_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = core.restart();
+                Err((staged, e.to_string()))
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Err((staged, msg)) = install_res {
+        *slot = Some(staged);
+        return Err(msg);
     }
     app.restart()
 }
@@ -408,12 +443,12 @@ mod tests {
     }
 
     #[test]
-    fn busy_guard_prevents_concurrent_access_and_releases_on_drop() {
-        let flag = AtomicBool::new(false);
+    fn pending_mutex_prevents_concurrent_access_and_releases_on_drop() {
+        let pending = Pending::default();
         {
-            let _g1 = BusyGuard::acquire(&flag).unwrap();
-            assert!(BusyGuard::acquire(&flag).is_err());
+            let _g1 = pending.0.try_lock().unwrap();
+            assert!(pending.0.try_lock().is_err());
         }
-        assert!(BusyGuard::acquire(&flag).is_ok());
+        assert!(pending.0.try_lock().is_ok());
     }
 }

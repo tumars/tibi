@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { withKokoroMirror } from './kokoroMirror';
+import { withKokoroMirror } from './modelMirror';
 
 /**
  * Kokoro 放在 Worker 里跑：ONNX 推理是同步的大段 wasm 计算，在主线程上一句要算好几秒，整个界面都卡住。

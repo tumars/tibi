@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
@@ -46,7 +46,7 @@ export async function checkUrl(raw: string, opts?: CheckUrlOptions): Promise<URL
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new TibiError('invalid_source', '只支持 http 和 https 网址');
   const host = u.hostname.replace(/^\[|\]$/g, '');
   if (web.isBlockedHostname(host)) throw new TibiError('invalid_source', '不能抓取本机或局域网地址');
-  if (isIP(host)) { if (web.isPrivateIp(host)) throw new TibiError('invalid_source', '不能抓取本机或局域网地址'); return u; }
+  if (isIP(host)) return u;
   try {
     const addrs = opts?.lookupHost ? await opts.lookupHost(host) : await lookup(host, { all: true });
     if (addrs.length === 0) throw new TibiError('invalid_source', '不能抓取本机或局域网地址');
@@ -78,7 +78,8 @@ async function readTextCapped(res: Response, maxBytes: number): Promise<string> 
   }
   if (!res.body) return res.text();
   const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
+  const decoder = new TextDecoder('utf-8');
+  let out = '';
   let total = 0;
   try {
     while (true) {
@@ -90,12 +91,13 @@ async function readTextCapped(res: Response, maxBytes: number): Promise<string> 
         await reader.cancel().catch(() => undefined);
         throw new TibiError('invalid_source', `响应内容超过 ${Math.round(maxBytes / (1 << 20))} MB 上限`);
       }
-      chunks.push(value);
+      out += decoder.decode(value, { stream: true });
     }
+    out += decoder.decode();
   } finally {
     reader.releaseLock();
   }
-  return new TextDecoder('utf-8').decode(Buffer.concat(chunks, total));
+  return out;
 }
 
 function stripSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
@@ -124,7 +126,7 @@ function fileBackups(dbPath: string): BackupStore | undefined {
       }
       return out;
     },
-    async remove(path) { if (dirname(path) === dir) await unlink(path).catch(() => undefined); },
+    async remove(path) { if (resolve(dirname(path)) === resolve(dir)) await unlink(path).catch(() => undefined); },
   };
 }
 
@@ -175,35 +177,27 @@ export function nodePlatform(opts: NodePlatformOptions): Platform {
     async fetchUrl(url, o = {}): Promise<FetchedPage> {
       let current = await checkUrl(url);
       let reqHeaders: Record<string, string> = { 'user-agent': `Tibi/${opts.app_version} (+https://github.com/tumars/tibi)`, accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5', ...o.headers, ...o.post?.headers };
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), o.timeout_ms ?? 20_000);
-      const onAbort = () => ctrl.abort();
-      if (o.signal?.aborted) ctrl.abort();
-      else o.signal?.addEventListener('abort', onAbort, { once: true });
-      try {
-        for (let hop = 0; hop < 5; hop++) {
-          const res = await fetch(current, { redirect: 'manual', signal: ctrl.signal, method: o.post ? 'POST' : 'GET', body: o.post?.body, headers: reqHeaders });
-          if (!o.post && res.status >= 300 && res.status < 400 && res.headers.get('location')) {
-            await res.body?.cancel().catch(() => undefined);
-            const next = await checkUrl(new URL(res.headers.get('location')!, current).toString());   // 重定向每跳重查
-            if (next.origin !== current.origin) reqHeaders = stripSensitiveHeaders(reqHeaders);
-            current = next;
-            continue;
-          }
-          const content_type = res.headers.get('content-type') ?? '';
-          const body = res.status === 304 ? '' : await readTextCapped(res, MAX_FETCH_BYTES);
-          const etag = res.headers.get('etag') ?? undefined; const last_modified = res.headers.get('last-modified') ?? undefined;
-          return { status: res.status, final_url: current.toString(), content_type, body, ...(etag || last_modified ? { headers: { ...(etag ? { etag } : {}), ...(last_modified ? { last_modified } : {}) } } : {}) };
+      const timeoutSig = AbortSignal.timeout(o.timeout_ms ?? 20_000);
+      const signal = o.signal ? AbortSignal.any([o.signal, timeoutSig]) : timeoutSig;
+      for (let hop = 0; hop < 5; hop++) {
+        const res = await fetch(current, { redirect: 'manual', signal, method: o.post ? 'POST' : 'GET', body: o.post?.body, headers: reqHeaders });
+        if (!o.post && res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+          await res.body?.cancel().catch(() => undefined);
+          const next = await checkUrl(new URL(res.headers.get('location')!, current).toString());   // 重定向每跳重查
+          if (next.origin !== current.origin) reqHeaders = stripSensitiveHeaders(reqHeaders);
+          current = next;
+          continue;
         }
-        throw new TibiError('invalid_source', '重定向次数太多');
-      } finally {
-        clearTimeout(timer);
-        o.signal?.removeEventListener('abort', onAbort);
+        const content_type = res.headers.get('content-type') ?? '';
+        const body = res.status === 304 ? '' : await readTextCapped(res, MAX_FETCH_BYTES);
+        const etag = res.headers.get('etag') ?? undefined; const last_modified = res.headers.get('last-modified') ?? undefined;
+        return { status: res.status, final_url: current.toString(), content_type, body, ...(etag || last_modified ? { headers: { ...(etag ? { etag } : {}), ...(last_modified ? { last_modified } : {}) } } : {}) };
       }
+      throw new TibiError('invalid_source', '重定向次数太多');
     },
     extractReadable: (html, url) => web.extractReadable(html, url, linkedomParse),
     htmlToMarkdown: (html, url) => web.htmlToMarkdown(html, url, linkedomParse),
-    readFile: (path) => readFile(path).then(b => new Uint8Array(b)),
+    readFile: (path) => readFile(path).then(b => new Uint8Array(b.buffer, b.byteOffset, b.byteLength)),
     getSecret: opts.getSecret,
     info: () => ({ app_version: opts.app_version, platform: process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux', db_path: opts.db_path }),
     isOnline: () => true,

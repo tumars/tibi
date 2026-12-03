@@ -7,6 +7,7 @@ import { KeyGuide } from '../components/KeyGuide';
 import { sampleMeta } from '../components/Samples';
 import { GenreBadge } from '../components/TibiIcons';
 import { InfoTip } from '../components/ui';
+import { startTrackedImport } from '../lib/importTracker';
 import { PRESETS, saveProvider, saveSiliconFlowBundle } from '../lib/providers';
 import { classifyInput, GENRE_NAMES, isImeKey } from '../lib/util';
 import { errorInfo, isWeb, rpc } from '../rpc';
@@ -104,34 +105,32 @@ function FirstRead({ onFox, onSay, onOpen, onSkip, onBack }: { onFox: (s: string
     return () => { mounted.current = false; activeCleanup.current?.(); activeCleanup.current = undefined; };
   }, []);
 
-  const run = async (source: { type: 'sample'; id: string } | { type: 'url'; url: string } | { type: 'text'; text: string }, title: string) => {
+  const run = (source: { type: 'sample'; id: string } | { type: 'url'; url: string } | { type: 'text'; text: string }, title: string) => {
     activeCleanup.current?.();
     setState({ title, sample: source.type === 'sample', running: true }); onFox('reading');
-    let importId: string | undefined; const early = new Map<string, { id?: string; error?: string }>();
-    const finish = (r: { id?: string; error?: string }) => {
-      offDone();
-      if (activeCleanup.current === offDone) activeCleanup.current = undefined;
-      if (!mounted.current) return;
-      if (r.id) {
-        if (openWhenDone.current) { onOpen(r.id); return; }
-        void rpc.call('documents.get', { id: r.id }).then(
-          d => { if (!mounted.current) return; setState(s => s && { ...s, title: d.title, running: false, doc: { id: d.id, level: d.level } }); onFox('happy'); onSay(tl('第一篇准备好了。')); },
-          e => { if (!mounted.current) return; setState(s => s && { ...s, running: false, error: errorInfo(e).message }); onFox('idle'); },
-        );
-      } else {
-        setState(s => s && { ...s, running: false, error: r.error ?? tl('导入失败') }); onFox('idle');
-      }
-    };
-    const offDone = rpc.on('import.done', d => { const r = d.ok ? { id: d.document_id } : { error: d.error }; if (!importId) early.set(d.import_id, r); else if (d.import_id === importId) finish(r); });
-    activeCleanup.current = offDone;
-    try {
-      const id = importId = (await rpc.call('documents.import', { source })).import_id;
-      const e = early.get(id); if (e) finish(e);
-    } catch (e) {
-      offDone();
-      if (activeCleanup.current === offDone) activeCleanup.current = undefined;
-      if (mounted.current) setState(s => s && { ...s, running: false, error: errorInfo(e).message });
-    }
+    const stop = startTrackedImport(
+      { source },
+      {
+        onDone: d => {
+          if (activeCleanup.current === stop) activeCleanup.current = undefined;
+          if (!mounted.current) return;
+          if (d.ok && d.document_id) {
+            if (openWhenDone.current) { onOpen(d.document_id); return; }
+            void rpc.call('documents.get', { id: d.document_id }).then(
+              doc => { if (!mounted.current) return; setState(s => s && { ...s, title: doc.title, running: false, doc: { id: doc.id, level: doc.level } }); onFox('happy'); onSay(tl('第一篇准备好了。')); },
+              e => { if (!mounted.current) return; setState(s => s && { ...s, running: false, error: errorInfo(e).message }); onFox('idle'); },
+            );
+          } else {
+            setState(s => s && { ...s, running: false, error: d.error ?? tl('导入失败') }); onFox('idle');
+          }
+        },
+        onError: e => {
+          if (activeCleanup.current === stop) activeCleanup.current = undefined;
+          if (mounted.current) setState(s => s && { ...s, running: false, error: errorInfo(e).message });
+        },
+      },
+    );
+    activeCleanup.current = stop;
   };
 
   useEffect(() => {

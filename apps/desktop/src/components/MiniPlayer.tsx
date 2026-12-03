@@ -8,11 +8,18 @@ import { CoverArt } from './CoverArt';
 /**
  * 全局迷你播放器（17 §2.1）：离开当前正在播放的单集页面时自动浮现在主内容区底部，
  * 切换去生词本、词典或复习页不中断播放，点标题一键回到听读页。
+ * 外层仅订阅 docId，位于单集听读页时不订阅高频 currentMs，避免无效重渲染。
  */
 export function MiniPlayer() {
   const loc = useLocation();
-  const nav = useNavigate();
   const docId = useAudio(s => s.docId);
+  const downloaded = useAudio(s => s.downloaded);
+  if (!docId || !downloaded || loc.pathname === `/read/${docId}` || loc.pathname.startsWith(`/read/${docId}/`)) return null;
+  return <MiniPlayerBar docId={docId} />;
+}
+
+function MiniPlayerBar({ docId }: { docId: string }) {
+  const nav = useNavigate();
   const title = useAudio(s => s.title);
   const author = useAudio(s => s.author);
   const cover = useAudio(s => s.cover);
@@ -24,7 +31,6 @@ export function MiniPlayer() {
   const skip = useAudio(s => s.skip);
   const close = useAudio(s => s.close);
 
-  if (!docId || loc.pathname === `/read/${docId}` || loc.pathname.startsWith(`/read/${docId}/`)) return null;
   const pct = durationMs > 0 ? Math.min(100, (currentMs / durationMs) * 100) : 0;
 
   return (

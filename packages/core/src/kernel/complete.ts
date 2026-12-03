@@ -17,11 +17,11 @@ export type Resolver = (ctx: Ctx, tier: Tier, provider_id?: string) => Promise<R
 async function isLocalProvider(ctx: Ctx, tier: Tier, provider_id?: string): Promise<boolean> {
   const row = provider_id
     ? await ctx.db.get<{ protocol: string; base_url: string | null }>('SELECT protocol, base_url FROM providers WHERE id = ? AND deleted_at IS NULL', [provider_id])
-    : await ctx.db.get<{ protocol: string; base_url: string | null }>("SELECT protocol, base_url FROM providers WHERE kind = 'llm' AND deleted_at IS NULL AND (tier = ? OR is_default = 1) ORDER BY CASE WHEN tier = ? THEN 0 ELSE 1 END LIMIT 1", [tier, tier]);
+    : await ctx.db.get<{ protocol: string; base_url: string | null }>("SELECT protocol, base_url FROM providers WHERE kind = 'llm' AND deleted_at IS NULL AND (tier = ? OR is_default = 1) ORDER BY CASE WHEN tier = ? THEN 0 ELSE 1 END, is_default DESC, created_at ASC LIMIT 1", [tier, tier]);
   if (!row) return false;
   if (row.protocol === 'ollama') return true;
   if (row.base_url) {
-    try { const h = new URL(row.base_url).hostname; return h === 'localhost' || h === '127.0.0.1' || h === '::1'; } catch { /* ignore */ }
+    try { const h = new URL(row.base_url).hostname.replace(/^\[|\]$/g, '').toLowerCase(); return h === 'localhost' || h === '127.0.0.1' || h === '::1'; } catch { /* ignore */ }
   }
   return false;
 }
@@ -43,8 +43,9 @@ export async function completeOnce(ctx: Ctx, resolve: Resolver, o: CompleteOptio
   const t0 = now();
   try { await agent.prompt(o.prompt); } finally { unsub(); o.signal?.removeEventListener('abort', onAbort); }
   const latency_ms = now() - t0;
+  if (o.signal?.aborted || msg?.stopReason === 'aborted') throw new TibiError('busy', '已取消');
   if (!msg) throw new TibiError('model_unavailable', '模型没有回复');
-  if (msg.stopReason === 'error' || msg.stopReason === 'aborted') throw new TibiError('model_unavailable', friendlyModelError(msg.errorMessage ?? String(msg.stopReason)));
+  if (msg.stopReason === 'error') throw new TibiError('model_unavailable', friendlyModelError(msg.errorMessage ?? 'error'));
   const text = msg.content.filter((c): c is { type: 'text'; text: string } => c.type === 'text').map(c => c.text).join('').trim();
   return { text, model: msg.model, latency_ms };
 }

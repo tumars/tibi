@@ -35,11 +35,12 @@ export class Core {
     const self = this;
     const ctx: Ctx = {
       db: this.db, dict: this.dict, platform: this.platform, events: this.events, caller,
-      async permission() {
-        const row = await self.db.get<{ assistant_prefs: string }>("SELECT assistant_prefs FROM user_profile WHERE id = '1'");
+      async permission(this: Ctx | void) {
+        const db = (this ?? ctx).db;
+        const row = await db.get<{ assistant_prefs: string }>("SELECT assistant_prefs FROM user_profile WHERE id = '1'");
         try { return (JSON.parse(row?.assistant_prefs ?? '{}').permission as 'ask' | 'default' | 'auto') ?? 'default'; } catch { return 'default'; }
       },
-      call: <T>(m: string, p: unknown) => self.dispatcher.call<T>(m, p, ctx),
+      call<T>(this: Ctx | void, m: string, p: unknown) { return self.dispatcher.call<T>(m, p, this ?? ctx); },
       ai: self.ai ? { complete: o => self.ai!(ctx, o) } : undefined,
     };
     return ctx;

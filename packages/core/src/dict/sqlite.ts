@@ -9,16 +9,18 @@ import type { Dict } from './types.js';
 interface StardictRow extends Record<string, string | number | null> { word: string; phonetic: string | null; definition: string | null; translation: string | null; pos: string | null; collins: number | null; oxford: number | null; tag: string | null; bnc: number | null; frq: number | null; exchange: string | null }
 
 export class SqliteDict implements Dict {
+  private extrasTables?: { atlas: boolean; wordnet: boolean };
   constructor(private readonly db: Database) {}
 
   async lookup(word: string): Promise<DictEntry | undefined> {
     const w = word.toLowerCase().trim();
     const r = await this.db.get<StardictRow>('SELECT word, phonetic, definition, translation, pos, collins, oxford, tag, bnc, frq, exchange FROM stardict WHERE word = ? COLLATE NOCASE ORDER BY word = ? DESC LIMIT 1', [w, w]);
     if (!r) return undefined;
+    const ex = parseExchangeInfo(r.exchange, r.word);
     return {
       word: r.word, phonetic: r.phonetic ?? undefined, translation: (r.translation ?? '').replace(/\\n/g, '\n'), definition: r.definition?.replace(/\\n/g, '\n') ?? undefined, pos: r.pos ?? undefined,
       collins: r.collins ?? undefined, oxford: !!r.oxford, exam: (r.tag ?? '').split(/\s+/).filter(Boolean),
-      frequency: r.frq || r.bnc || undefined, forms: parseExchange(r.exchange), ...parseInflections(r.exchange, r.word),
+      frequency: r.frq || r.bnc || undefined, forms: ex.forms, inflections: ex.inflections, base: ex.base,
     };
   }
 
@@ -34,18 +36,15 @@ export class SqliteDict implements Dict {
   }
 
   async frequencyRanks(lemmas: string[]): Promise<Map<string, number>> {
-    const out = new Map<string, number>();
-    const lower = [...new Set(lemmas.map(l => l.toLowerCase()))];
     const found = new Map<string, number>();
+    const lower = [...new Set(lemmas.map(l => l.toLowerCase()))];
     for (let i = 0; i < lower.length; i += 400) {
       const chunk = lower.slice(i, i + 400);
       const rows = await this.db.all<{ word: string; frq: number | null; bnc: number | null }>(`SELECT word, frq, bnc FROM stardict WHERE word COLLATE NOCASE IN (${chunk.map(() => '?').join(',')})`, chunk);
       for (const r of rows) { const v = r.frq || r.bnc; if (v) found.set(r.word.toLowerCase(), v); }
     }
-    for (const w of lower) {
-      const v = found.get(w);
-      if (v !== undefined) out.set(w, v);
-    }
+    const out = new Map<string, number>();
+    for (const w of lower) { const v = found.get(w); if (v !== undefined) out.set(w, v); }
     return out;
   }
 
@@ -85,30 +84,40 @@ export class SqliteDict implements Dict {
     return rows.map(r => ({ r, d: damerauLevenshtein(w, r.word.toLowerCase(), max) })).filter(x => x.d <= max).sort((a, b) => a.d - b.d).slice(0, limit).map(x => toBrief(x.r));
   }
 
+  private async checkExtrasTables() {
+    if (!this.extrasTables) {
+      const rows = await this.db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('word_atlas', 'wn_sense', 'wn_synset')");
+      const names = new Set(rows.map(r => r.name));
+      this.extrasTables = { atlas: names.has('word_atlas'), wordnet: names.has('wn_sense') && names.has('wn_synset') };
+    }
+    return this.extrasTables;
+  }
+
   async extras(word: string): Promise<DictExtras | undefined> {
     const w = word.trim();
-    try {
-      const a = await this.db.get<AtlasRow>('SELECT word, cefr, tip, examples, collocations, family, synonyms, antonyms FROM word_atlas WHERE word = ? COLLATE NOCASE', [w]);
-      const all = await this.db.all<SenseRow>(
-        `SELECT s.word, s.pos, s.rank, s.antonyms, y.definition, y.examples, y.members FROM wn_sense s JOIN wn_synset y ON y.id = s.synset
-         WHERE s.word = ? COLLATE NOCASE ORDER BY s.rank`, [w]);
-      // 大小写不同可能是另一个词（china 瓷器 / China 中国）：有写法完全一样的就只要它；
-      // 没有时，小写的查询可以退到大写词头（monday → Monday），反过来不行
-      const same = all.filter(r => r.word === w);
-      const rows = same.length || w !== w.toLowerCase() ? same : all;
-      if (!a && !rows.length) return undefined;
-      const senses = rows
-        .map(r => ({ pos: r.pos, definition: r.definition, synonyms: (JSON.parse(r.members) as string[]).filter(m => m.toLowerCase() !== w.toLowerCase()), examples: JSON.parse(r.examples) as string[] }))
-        .filter(s => s.synonyms.length || s.examples.length);
-      const antonyms = [...new Set(rows.flatMap(r => (r.antonyms ? JSON.parse(r.antonyms) as string[] : [])))];
-      if (!a && !senses.length && !antonyms.length) return undefined;
-      return {
-        word: a?.word ?? rows[0]!.word,
-        atlas: a ? { cefr: a.cefr ?? undefined, tip: a.tip ?? undefined, examples: JSON.parse(a.examples), collocations: JSON.parse(a.collocations), family: JSON.parse(a.family), synonyms: JSON.parse(a.synonyms), antonyms: JSON.parse(a.antonyms) } : undefined,
-        senses,
-        antonyms,
-      };
-    } catch { return undefined; }   // 旧版 dict.db 没有这些表
+    const tables = await this.checkExtrasTables();
+    if (!tables.atlas && !tables.wordnet) return undefined;
+    const a = tables.atlas ? await this.db.get<AtlasRow>('SELECT word, cefr, tip, examples, collocations, family, synonyms, antonyms FROM word_atlas WHERE word = ? COLLATE NOCASE', [w]) : undefined;
+    const all = tables.wordnet ? await this.db.all<SenseRow>(
+      `SELECT s.word, s.pos, s.rank, s.antonyms, y.definition, y.examples, y.members FROM wn_sense s JOIN wn_synset y ON y.id = s.synset
+       WHERE s.word = ? COLLATE NOCASE ORDER BY s.rank`, [w]) : [];
+    // 大小写不同可能是另一个词（china 瓷器 / China 中国）：有写法完全一样的就只要它；
+    // 没有时，小写的查询可以退到大写词头（monday → Monday），反过来不行
+    const same = all.filter(r => r.word === w);
+    const rows = same.length || w !== w.toLowerCase() ? same : all;
+    if (!a && !rows.length) return undefined;
+    const parseArr = <T>(raw: string | null | undefined): T[] => { if (!raw) return []; try { const v = JSON.parse(raw); return Array.isArray(v) ? v as T[] : []; } catch { return []; } };
+    const senses = rows
+      .map(r => ({ pos: r.pos, definition: r.definition, synonyms: parseArr<string>(r.members).filter(m => m.toLowerCase() !== w.toLowerCase()), examples: parseArr<string>(r.examples) }))
+      .filter(s => s.synonyms.length || s.examples.length);
+    const antonyms = [...new Set(rows.flatMap(r => parseArr<string>(r.antonyms)))];
+    if (!a && !senses.length && !antonyms.length) return undefined;
+    return {
+      word: a?.word ?? rows[0]!.word,
+      atlas: a ? { cefr: a.cefr ?? undefined, tip: a.tip ?? undefined, examples: parseArr(a.examples), collocations: parseArr(a.collocations), family: parseArr(a.family), synonyms: parseArr(a.synonyms), antonyms: parseArr(a.antonyms) } : undefined,
+      senses,
+      antonyms,
+    };
   }
 }
 
@@ -134,27 +143,25 @@ function zhMatchScore(translation: string, q: string): number {
   return best;
 }
 
-/** exchange 里带类型的词形和原形（`0:go/1:p`：went 是 go 的变形）；指向自己的不算 */
-function parseInflections(ex: string | null, word: string): Pick<DictEntry, 'inflections' | 'base'> {
-  const inflections: NonNullable<DictEntry['inflections']> = []; let base: string | undefined;
-  for (const part of (ex ?? '').split('/')) {
+/** 单遍解析 ECDICT exchange 字段：同时提取词形列表、带类型变形与原形（`0:go/1:p`） */
+function parseExchangeInfo(ex: string | null, word: string): Pick<DictEntry, 'forms' | 'inflections' | 'base'> {
+  const forms: string[] = [];
+  const inflections: NonNullable<DictEntry['inflections']> = [];
+  let base: string | undefined;
+  if (!ex) return { forms, inflections, base };
+  const lowerWord = word.toLowerCase();
+  for (const part of ex.split('/')) {
     const i = part.indexOf(':'); if (i < 1) continue;
     const type = part.slice(0, i); const form = part.slice(i + 1); if (!form) continue;
-    if (type === '0') { if (form.toLowerCase() !== word.toLowerCase()) base = form; }
-    else if (/^[pdi3rts]$/.test(type)) inflections.push({ type: type as 'p', form });
+    if (type === '0') { if (form.toLowerCase() !== lowerWord) base = form; continue; }
+    if (type === '1') continue;
+    if (!/^\d/.test(form)) forms.push(form);
+    if (/^[pdi3rts]$/.test(type)) inflections.push({ type: type as 'p', form });
   }
-  return { inflections, base };
+  return { forms, inflections, base };
 }
 
 /** ECDICT exchange 字段：`p:went/d:gone/i:going/3:goes/s:...` → 词形列表（跳过 0:原形 与 1:变形标志） */
 export function parseExchange(ex: string | null): string[] {
-  if (!ex) return [];
-  const out: string[] = [];
-  for (const part of ex.split('/')) {
-    const i = part.indexOf(':'); if (i < 1) continue;
-    const type = part.slice(0, i); const form = part.slice(i + 1);
-    if (!form || type === '0' || type === '1' || /^\d/.test(form)) continue;
-    out.push(form);
-  }
-  return out;
+  return parseExchangeInfo(ex, '').forms;
 }

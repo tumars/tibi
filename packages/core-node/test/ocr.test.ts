@@ -25,9 +25,12 @@ function scannedPdf(jpg: Buffer, w: number, h: number): string {
 }
 
 describe('OCR（M4）', () => {
-  it('PNG 编码器输出合法的文件头', () => {
-    const png = encodePng({ width: 2, height: 1, data: new Uint8Array([255, 0, 0, 0, 255, 0]), kind: 2 });
-    expect([...png.subarray(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+  it('PNG 编码器输出合法的文件头并按通道数使用原生色深（RGB=2、灰度=0）', () => {
+    const rgb = encodePng({ width: 2, height: 1, data: new Uint8Array([255, 0, 0, 0, 255, 0]), kind: 2 });
+    expect([...rgb.subarray(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    expect(rgb[25]).toBe(2); // IHDR colorType = 2 (RGB)
+    const gray = encodePng({ width: 2, height: 1, data: new Uint8Array([10, 200]), kind: 1 });
+    expect(gray[25]).toBe(0); // IHDR colorType = 0 (Grayscale)
   });
 
   it('扫描版 PDF 被识别为 needs_ocr', async () => {

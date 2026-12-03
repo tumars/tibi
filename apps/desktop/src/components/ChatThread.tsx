@@ -154,6 +154,13 @@ export function ChatThread({ conversationId, skill, context, pending, placeholde
   /** 让 Tibi 导入这个网址：回答中就排队 */
   const importInChat = (url: string) => { const q = tl('导入这篇：{url}', { url }); if (running) enqueue(q); else void send(q, undefined, undefined, model); };
   const visible = msgs.filter(m => m.role !== 'tool' && (m.text || m.blocks?.length || m.interrupted));
+  const supplementIds = new Set<string>();
+  const seenUserTurns = new Set<string>();
+  for (const m of visible) {
+    if (m.role !== 'user' || !m.turn_id) continue;
+    if (m.turn_id !== m.id && seenUserTurns.has(m.turn_id)) supplementIds.add(m.id);
+    seenUserTurns.add(m.turn_id);
+  }
   const speaking = useSpeaking();
   // 换了对话，或正在读的这条被改写、重答冲掉了：别留着没有按钮能停的声音
   useEffect(() => { if (speaking?.key.startsWith('msg:') && !msgs.some(m => `msg:${m.id}` === speaking.key)) stopSpeaking(); }, [msgs, speaking]);
@@ -213,7 +220,7 @@ export function ChatThread({ conversationId, skill, context, pending, placeholde
         }}>
           {cursor && <button className="linkbtn loadolder" onClick={older}>{tl('加载更早的消息')}</button>}
           {visible.map((m, i) => m.role === 'user'
-            ? <div key={m.id} className={`msg u${editing === m.id ? ' editing' : ''}`}>{m.text}{m.attachment && <div className="msgatt">{m.attachment}</div>}{m.turn_id && m.turn_id !== m.id && visible.slice(0, i).some(p => p.role === 'user' && p.turn_id === m.turn_id) && <div className="msgatt">{tl('回答中补充的')}</div>}{!running && !m.id.startsWith('local-') && <button className="msgedit" aria-label={tl('改这句')} title={tl('改这句')} onClick={() => { setEditing(m.id); fill(m.text ?? ''); }}><Pencil size={12} /></button>}</div>
+            ? <div key={m.id} className={`msg u${editing === m.id ? ' editing' : ''}`}>{m.text}{m.attachment && <div className="msgatt">{m.attachment}</div>}{supplementIds.has(m.id) && <div className="msgatt">{tl('回答中补充的')}</div>}{!running && !m.id.startsWith('local-') && <button className="msgedit" aria-label={tl('改这句')} title={tl('改这句')} onClick={() => { setEditing(m.id); fill(m.text ?? ''); }}><Pencil size={12} /></button>}</div>
             : <div key={m.id} className="msg a" tabIndex={isMobileUi() ? undefined : 0} onContextMenu={isMobileUi() ? undefined : e => answerMenu(m.text, e)} onKeyDown={isMobileUi() ? undefined : e => answerMenu(m.text, e)}><ProcessCard steps={m.steps ?? []} thinking={m.thinking} thinkMs={m.think_ms} />{m.blocks ? <Blocks blocks={m.blocks} states={widgetStates} update={updateWidget} fill={fill} answer={answer} /> : m.text && <Markdown text={m.text} />}{m.receipts && <Receipts items={m.receipts} undo={id => void undoReceipt(m.id, id)} />}{m.interrupted && <div className="chaterr">{m.interrupted.reason === 'cancel' ? tl('已停止') : m.interrupted.message || tl('出错了')}{m.interrupted.message && modelError(m.interrupted.message) && <> · <button className="linkbtn" onClick={goConnect}>{tl('去连接模型')}</button></>}{i === visible.length - 1 && !running && m.turn_id && <> · <button className="linkbtn" onClick={() => void retry(m.turn_id!)}>{tl('重试')}</button></>}</div>}<div className="prov-line"><TibiAvatar size={17} /><span>Tibi</span>{m.skill && <> · <span>{m.skill}</span></>}{m.text && <span className={`msgacts${speaking?.key === `msg:${m.id}` || (i === visible.length - 1 && !running && !live.length) ? ' on' : ''}`}>
               <CopyButton text={m.text} />
               {!isMobileUi() && <ObjectMenuButton onClick={e => menu.open({ text: m.text }, e)} />}

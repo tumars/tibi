@@ -157,11 +157,14 @@ export async function importOpmlFeeds(
 
   let invalid = 0;
   let skipped = 0;
+  const seenUrls = new Set<string>();
   const toInsert: { url: string; title: string; title_custom: number; site_url: string | null; folder: string | null }[] = [];
 
   for (const e of slice) {
     const check = checkUrlShape(e.url);
     if (!check.ok || !check.url) { invalid++; continue; }
+    if (seenUrls.has(check.url)) { skipped++; continue; }
+    seenUrls.add(check.url);
     const existing = await getFeedByUrl(ctx.db, check.url);
     if (existing) { skipped++; continue; }
     const host = check.host ?? check.url;

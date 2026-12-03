@@ -38,7 +38,17 @@ const DEFAULT_ASR_MODEL: Record<string, string> = {
   deepgram: 'nova-3',
 };
 
-/** 剥离 SenseVoice 等模型偶发输出的控制标签（如 <|en|><|NEUTRAL|><|Speech|>） */
+const toBytes = (b: Buffer) => new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+const tmpSuffix = () => `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+
+/** 用户显式配置的自托管 ASR 地址允许本机/局域网（同 Ollama 策略），仍只允许 http(s)；默认云端地址走严格 checkUrl */
+async function checkAsrEndpoint(url: string, userConfiguredBase: boolean): Promise<URL> {
+  if (!userConfiguredBase) return checkUrl(url);
+  let u: URL;
+  try { u = new URL(url); } catch { throw new TibiError('invalid_source', 'ASR 服务地址格式不对'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new TibiError('invalid_source', 'ASR 服务地址只支持 http 和 https');
+  return u;
+}
 export function stripAsrTags(raw: string): string {
   return raw.replace(/<\|[^|<>]{1,32}\|>/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -119,6 +129,7 @@ export function createMediaOps(dbPath: string, appVersion: string) {
     else opts.signal?.addEventListener('abort', onAbort, { once: true });
     try {
       let res: Response | undefined;
+      let tooManyRedirects = false;
       for (let hop = 0; hop < 6; hop++) {
         res = await fetch(current, {
           redirect: 'manual', signal: ctrl.signal,
@@ -126,14 +137,15 @@ export function createMediaOps(dbPath: string, appVersion: string) {
         });
         if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
           await res.body?.cancel().catch(() => undefined);
+          if (hop === 5) { tooManyRedirects = true; break; }
           current = await checkUrl(new URL(res.headers.get('location')!, current).toString());
           continue;
         }
         break;
       }
-      if (!res || res.status >= 300) {
+      if (!res || tooManyRedirects || res.status >= 300) {
         await res?.body?.cancel().catch(() => undefined);
-        throw new TibiError('invalid_source', `音频下载失败（${res ? (res.status < 400 ? '重定向次数太多' : res.status) : '网络错误'}）`);
+        throw new TibiError('invalid_source', `音频下载失败（${tooManyRedirects ? '重定向次数太多' : res ? res.status : '网络错误'}）`);
       }
       const mime = (res.headers.get('content-type') ?? '').split(';')[0]!.trim() || 'audio/mpeg';
       const contentLen = Number(res.headers.get('content-length') ?? 0) || undefined;
@@ -145,7 +157,7 @@ export function createMediaOps(dbPath: string, appVersion: string) {
       const ext = extFrom(current.toString(), mime);
       const fileName = `${safeKey(key)}${ext}`;
       const absPath = join(podDir, fileName);
-      const tmpPath = `${absPath}.${process.pid}.${Date.now()}.tmp`;
+      const tmpPath = `${absPath}.${tmpSuffix()}`;
       await mkdir(podDir, { recursive: true });
 
       let loaded = 0;
@@ -199,7 +211,12 @@ export function createMediaOps(dbPath: string, appVersion: string) {
         if (loaded > maxBytes) {
           throw new TibiError('invalid_source', `音频体积超过 ${(maxBytes / (1 << 20)).toFixed(0)} MB 上限`);
         }
-        await writeFile(tmpPath, buf);
+        try {
+          await writeFile(tmpPath, buf);
+        } catch (err) {
+          await unlink(tmpPath).catch(() => undefined);
+          throw err;
+        }
       }
       try {
         await rename(tmpPath, absPath);
@@ -219,7 +236,7 @@ export function createMediaOps(dbPath: string, appVersion: string) {
     const ext = extFrom(srcPath);
     const fileName = `${safeKey(key)}${ext}`;
     const absPath = join(podDir, fileName);
-    const tmpPath = `${absPath}.${process.pid}.${Date.now()}.tmp`;
+    const tmpPath = `${absPath}.${tmpSuffix()}`;
     await mkdir(podDir, { recursive: true });
     try {
       await copyFile(srcPath, tmpPath);
@@ -245,33 +262,92 @@ export function createMediaOps(dbPath: string, appVersion: string) {
     return out;
   };
 
+  const listTmpFiles = async () => {
+    if (!podDir) return [] as { abs: string; size: number; mtime: number }[];
+    const names = await readdir(podDir).catch(() => [] as string[]);
+    const out: { abs: string; size: number; mtime: number }[] = [];
+    for (const name of names) {
+      if (!name.endsWith('.tmp')) continue;
+      const abs = join(podDir, name);
+      const st = await stat(abs).catch(() => undefined);
+      if (st?.isFile()) out.push({ abs, size: st.size, mtime: st.mtimeMs });
+    }
+    return out;
+  };
+
+  const mediaExists = podDir ? async (logicalPath: string): Promise<boolean> => {
+    if (!logicalPath.startsWith('media:')) return false;
+    try {
+      const abs = resolveMediaFile(dbPath, logicalPath);
+      const st = await stat(abs);
+      return st.isFile() && st.size > 0;
+    } catch {
+      return false;
+    }
+  } : undefined;
+
+  const removeMedia = podDir ? async (logicalPath: string): Promise<boolean> => {
+    if (!logicalPath.startsWith('media:')) return false;
+    try {
+      const abs = resolveMediaFile(dbPath, logicalPath);
+      await unlink(abs);
+      return true;
+    } catch {
+      return false;
+    }
+  } : undefined;
+
   const mediaCacheInfo = podDir ? async (maxBytes = 2 * 1024 * 1024 * 1024): Promise<MediaCacheStats> => {
     const files = await listFiles();
     return { bytes: files.reduce((s, f) => s + f.size, 0), files: files.length, max_bytes: maxBytes };
   } : undefined;
 
-  const pruneMediaCache = podDir ? async (maxBytes: number): Promise<{ freed_bytes: number; removed_paths: string[] }> => {
+  const pruneMediaCache = podDir ? async (
+    maxBytes: number,
+    opts?: { protectedPaths?: Iterable<string> },
+  ): Promise<{ freed_bytes: number; removed_paths: string[] }> => {
+    // 顺手清理超过 1 小时的孤立 .tmp 临时文件（崩溃中断残留）
+    const staleBefore = Date.now() - 3600_000;
+    let freed_bytes = 0;
+    for (const tmp of await listTmpFiles()) {
+      if (tmp.mtime < staleBefore) { await unlink(tmp.abs).catch(() => undefined); freed_bytes += tmp.size; }
+    }
+    const keep = new Set(opts?.protectedPaths ?? []);
     const files = (await listFiles()).sort((a, b) => a.mtime - b.mtime); // 最旧在前
     let total = files.reduce((s, f) => s + f.size, 0);
-    let freed_bytes = 0;
     const removed_paths: string[] = [];
     for (const f of files) {
       if (total <= maxBytes) break;
+      if (keep.has(f.logical)) continue;
       await unlink(f.abs).catch(() => undefined);
       total -= f.size; freed_bytes += f.size; removed_paths.push(f.logical);
     }
     return { freed_bytes, removed_paths };
   } : undefined;
 
-  const clearMediaCache = podDir ? async (): Promise<{ freed_bytes: number; removed_paths: string[] }> => {
+  const clearMediaCache = podDir ? async (
+    opts?: { protectedPaths?: Iterable<string> },
+  ): Promise<{ freed_bytes: number; removed_paths: string[]; kept_files: number; kept_bytes: number }> => {
+    const keep = new Set(opts?.protectedPaths ?? []);
     const files = await listFiles();
     let freed_bytes = 0;
+    let kept_files = 0;
+    let kept_bytes = 0;
     const removed_paths: string[] = [];
     for (const f of files) {
+      if (keep.has(f.logical)) {
+        kept_files++;
+        kept_bytes += f.size;
+        continue;
+      }
       await unlink(f.abs).catch(() => undefined);
       freed_bytes += f.size; removed_paths.push(f.logical);
     }
-    return { freed_bytes, removed_paths };
+    for (const tmp of await listTmpFiles()) {
+      await unlink(tmp.abs).catch(() => undefined);
+      freed_bytes += tmp.size;
+    }
+    return { freed_bytes, removed_paths, kept_files, kept_bytes };
   } : undefined;
 
   const transcribeAudio = async (
@@ -293,7 +369,7 @@ export function createMediaOps(dbPath: string, appVersion: string) {
           : '非 MP3 音频超过 24 MB，超出 Whisper 单次上传上限；建议使用本地离线转写、MP3 或 Deepgram');
       }
     }
-    const bytes = new Uint8Array(await readFile(abs));
+    const bytes = toBytes(await readFile(abs));
 
     if (config.protocol === 'deepgram') {
       opts.onProgress?.('正在通过 Deepgram 转写逐字稿');
@@ -343,6 +419,7 @@ export function createMediaOps(dbPath: string, appVersion: string) {
     } finally {
       opts.signal?.removeEventListener('abort', onOuterAbort);
     }
+    if (opts.signal?.aborted || batchCtrl.signal.aborted) throw new TibiError('busy', '已取消');
 
     const all: TimedSegment[] = [];
     let totalDuration = 0;
@@ -363,7 +440,7 @@ export function createMediaOps(dbPath: string, appVersion: string) {
     return { segments: all, ...(totalDuration > 0 ? { duration_ms: Math.round(totalDuration) } : {}), engine: `${config.protocol}:${config.model || DEFAULT_ASR_MODEL[config.protocol] || 'whisper'}` };
   };
 
-  return { downloadMedia, copyMedia, mediaCacheInfo, pruneMediaCache, clearMediaCache, transcribeAudio, testAsr };
+  return { downloadMedia, copyMedia, mediaExists, removeMedia, mediaCacheInfo, pruneMediaCache, clearMediaCache, transcribeAudio, testAsr };
 }
 
 function asrSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
@@ -377,15 +454,17 @@ export async function testAsr(config: AsrConfig): Promise<{ ok: boolean; latency
   try {
     if (config.protocol === 'deepgram') {
       const base = (config.base_url || DEFAULT_ASR_BASE.deepgram!).replace(/\/+$/, '');
-      const u = await checkUrl(`${base}/v1/projects`);
+      const u = await checkAsrEndpoint(`${base}/v1/projects`, !!config.base_url);
       const res = await fetch(u, { redirect: 'manual', headers: { authorization: `Token ${config.api_key}` }, signal: AbortSignal.timeout(10_000) });
+      await res.body?.cancel().catch(() => undefined);
       if (!res.ok) return { ok: false, error: `鉴权失败（${res.status}）` };
       return { ok: true, latency_ms: Date.now() - t0 };
     }
     const defBase = DEFAULT_ASR_BASE[config.protocol] ?? DEFAULT_ASR_BASE.openai_whisper!;
     const base = (config.base_url || defBase).replace(/\/+$/, '');
-    const u = await checkUrl(`${base}/models`);
+    const u = await checkAsrEndpoint(`${base}/models`, !!config.base_url);
     const res = await fetch(u, { redirect: 'manual', headers: { authorization: `Bearer ${config.api_key}` }, signal: AbortSignal.timeout(10_000) });
+    await res.body?.cancel().catch(() => undefined);
     if (!res.ok) return { ok: false, error: `连接失败（${res.status}）` };
     return { ok: true, latency_ms: Date.now() - t0 };
   } catch (e) {
@@ -399,7 +478,7 @@ async function transcribeOpenAiCompatible(
   const isSiliconFlow = config.protocol === 'siliconflow_asr';
   const defBase = DEFAULT_ASR_BASE[config.protocol] ?? DEFAULT_ASR_BASE.openai_whisper!;
   const base = (config.base_url || defBase).replace(/\/+$/, '');
-  const url = await checkUrl(`${base}/audio/transcriptions`);
+  const url = await checkAsrEndpoint(`${base}/audio/transcriptions`, !!config.base_url);
   const form = new FormData();
   form.append('file', new Blob([audio as BlobPart], { type: mime }), fileName);
   form.append('model', config.model || DEFAULT_ASR_MODEL[config.protocol] || 'whisper-1');
@@ -442,7 +521,7 @@ async function transcribeDeepgram(
   const base = (config.base_url || 'https://api.deepgram.com').replace(/\/+$/, '');
   const model = config.model || 'nova-3';
   const lang = config.language || 'en';
-  const url = await checkUrl(`${base}/v1/listen?model=${encodeURIComponent(model)}&smart_format=true&punctuate=true&utterances=true&diarize=true&language=${encodeURIComponent(lang)}`);
+  const url = await checkAsrEndpoint(`${base}/v1/listen?model=${encodeURIComponent(model)}&smart_format=true&punctuate=true&utterances=true&diarize=true&language=${encodeURIComponent(lang)}`, !!config.base_url);
   const res = await fetch(url, {
     method: 'POST',
     redirect: 'manual',
@@ -522,9 +601,15 @@ function skipId3v2(buf: Uint8Array): number {
 export function measureMp3DurationMs(buf: Uint8Array): number {
   let pos = skipId3v2(buf);
   let totalMs = 0;
+  let synced = false;
   while (pos + 4 <= buf.byteLength) {
     const h = parseMp3FrameHeader(buf, pos);
-    if (!h) { pos++; continue; }
+    if (!h) { synced = false; pos++; continue; }
+    // 未同步时要求后续偏移处紧跟第二帧（除非已到文件末尾），避免误把垃圾字节里的 0xFF 0xE0 当帧头
+    if (!synced && pos + h.length + 4 <= buf.byteLength && !parseMp3FrameHeader(buf, pos + h.length)) {
+      pos++; continue;
+    }
+    synced = true;
     pos += h.length;
     totalMs += h.durationMs;
   }
@@ -554,9 +639,15 @@ function splitMp3Internal(buf: Uint8Array, maxChunkBytes: number, maxChunkDurati
   let chunkDurationMs = 0;
   let totalMs = 0;
 
+  let synced = false;
   while (pos + 4 <= buf.byteLength) {
     const h = parseMp3FrameHeader(buf, pos);
-    if (!h) { pos++; continue; }
+    if (!h) { synced = false; pos++; continue; }
+    if (!synced && pos + h.length + 4 <= buf.byteLength && !parseMp3FrameHeader(buf, pos + h.length)) {
+      pos++; continue;
+    }
+    if (!synced && totalMs === 0) chunkStart = pos;
+    synced = true;
     const exceedsBytes = pos - chunkStart + h.length > maxChunkBytes;
     const exceedsDur = chunkDurationMs + h.durationMs > maxChunkDurationMs;
     if ((exceedsBytes || exceedsDur) && pos > chunkStart) {

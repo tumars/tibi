@@ -4,11 +4,9 @@
 //!
 //! 不是 iOS 时没有共享目录：取收件箱返回空、写快照什么都不做（测试时可以用 TIBI_APP_GROUP_DIR 指一个目录）。
 
+use crate::fs_util;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn group_dir() -> Option<PathBuf> {
     #[cfg(test)]
@@ -23,9 +21,7 @@ fn is_http_url(u: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// 取走分享扩展放进来的网址（读完即删）
-#[tauri::command]
-pub fn share_take_pending() -> Result<Vec<Value>, String> {
+fn share_take_pending_sync() -> Result<Vec<Value>, String> {
     let Some(dir) = group_dir().map(|d| d.join("share-inbox")) else { return Ok(vec![]) };
     let Ok(rd) = std::fs::read_dir(&dir) else { return Ok(vec![]) };
     let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
@@ -44,22 +40,28 @@ pub fn share_take_pending() -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-/// 写小组件快照（主应用每次刷新状态时写）
-#[tauri::command]
-pub fn widget_write(snapshot: Value) -> Result<(), String> {
+fn widget_write_sync(snapshot: Value) -> Result<(), String> {
     let Some(dir) = group_dir() else { return Ok(()) };
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("widget.{}.{seq}.tmp", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, snapshot.to_string()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    if let Err(e) = std::fs::rename(&tmp, dir.join("widget.json")) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    Ok(())
+    fs_util::write_atomic(&dir.join("widget.json"), snapshot.to_string().as_bytes(), false)
+        .map_err(|e| e.to_string())
+}
+
+/// 取走分享扩展放进来的网址（读完即删）
+#[cfg(any(mobile, feature = "mobile-preview"))]
+#[tauri::command]
+pub async fn share_take_pending() -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(share_take_pending_sync)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 写小组件快照（主应用每次刷新状态时写）
+#[cfg(any(mobile, feature = "mobile-preview"))]
+#[tauri::command]
+pub async fn widget_write(snapshot: Value) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || widget_write_sync(snapshot))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "ios")]
@@ -89,11 +91,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("share-inbox")).unwrap();
         std::fs::write(dir.join("share-inbox/1.json"), r#"{"url":"https://example.com/a","title":"A","later":false}"#).unwrap();
         std::fs::write(dir.join("share-inbox/2.json"), r#"{"url":"javascript:alert(1)"}"#).unwrap();
-        let got = super::share_take_pending().unwrap();
+        let got = super::share_take_pending_sync().unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0]["url"], "https://example.com/a");
-        assert!(super::share_take_pending().unwrap().is_empty());
-        super::widget_write(serde_json::json!({ "due": 3 })).unwrap();
+        assert!(super::share_take_pending_sync().unwrap().is_empty());
+        super::widget_write_sync(serde_json::json!({ "due": 3 })).unwrap();
         assert!(std::fs::read_to_string(dir.join("widget.json")).unwrap().contains("\"due\":3"));
         let _ = std::fs::remove_dir_all(dir);
         std::env::remove_var("TIBI_APP_GROUP_DIR");

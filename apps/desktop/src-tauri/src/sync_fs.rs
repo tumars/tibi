@@ -5,16 +5,15 @@
 //!
 //! 路径一律相对根目录，拒绝 `..`。
 
-use crate::{lock_or_recover, AllowedSyncRoots};
+use crate::{fs_util, lock_or_recover, AllowedSyncRoots};
 use base64::Engine;
 #[cfg(any(mobile, feature = "mobile-preview"))]
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 #[cfg(any(mobile, feature = "mobile-preview"))]
 use tauri::State;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
@@ -24,16 +23,21 @@ fn join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(root.join(p))
 }
 
-fn verify_sync_root(root: &str, allowed: &AllowedSyncRoots) -> Result<PathBuf, String> {
-    let cand = PathBuf::from(root);
-    let canon = std::fs::canonicalize(&cand).unwrap_or(cand);
-    let ok = lock_or_recover(&allowed.0)
+fn verify_sync_root_set(root: &str, allowed: &Mutex<HashSet<PathBuf>>) -> Result<PathBuf, String> {
+    let cand = Path::new(root);
+    let canon = fs_util::canonicalize_for_prefix_check(cand).ok_or_else(|| "permission_denied".to_string())?;
+    let ok = lock_or_recover(allowed)
         .iter()
         .any(|r| canon == *r || canon.starts_with(r));
     if !ok {
         return Err("permission_denied".into());
     }
     Ok(canon)
+}
+
+#[cfg(test)]
+fn verify_sync_root(root: &str, allowed: &AllowedSyncRoots) -> Result<PathBuf, String> {
+    verify_sync_root_set(root, &allowed.0)
 }
 
 fn placeholder(p: &Path) -> Option<PathBuf> {
@@ -64,21 +68,14 @@ pub(crate) fn read_under_root(root: &Path, path: &str) -> Result<Vec<u8>, String
 pub(crate) fn write_under_root(root: &Path, path: &str, data: &str) -> Result<(), String> {
     let p = join(root, path)?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?;
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    let name = p.file_name().ok_or("路径不对")?.to_string_lossy();
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = p.with_file_name(format!("{name}.tibi-tmp.{}.{seq}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(if e.raw_os_error() == Some(28) { "QUOTA".to_string() } else { e.to_string() });
-    }
-    if let Err(e) = std::fs::rename(&tmp, &p) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    Ok(())
+    fs_util::write_atomic(&p, &bytes, false).map_err(|e| {
+        // POSIX ENOSPC = 28, Windows ERROR_DISK_FULL = 112
+        if matches!(e.raw_os_error(), Some(28) | Some(112)) {
+            "QUOTA".to_string()
+        } else {
+            e.to_string()
+        }
+    })
 }
 
 pub(crate) fn list_under_root(root: &Path, dir: &str) -> Result<Vec<String>, String> {
@@ -116,43 +113,68 @@ pub(crate) fn remove_under_root(root: &Path, path: &str) -> Result<(), String> {
 /// 读文件：不存在时返回错误 "ENOENT"（iCloud 占位先触发下载）
 #[cfg(any(mobile, feature = "mobile-preview"))]
 #[tauri::command]
-pub fn sync_fs_read(root: String, path: String, allowed: State<'_, AllowedSyncRoots>) -> Result<tauri::ipc::Response, String> {
-    let root = verify_sync_root(&root, &allowed)?;
-    read_under_root(&root, &path).map(tauri::ipc::Response::new)
+pub async fn sync_fs_read(root: String, path: String, allowed: State<'_, AllowedSyncRoots>) -> Result<tauri::ipc::Response, String> {
+    let allowed = allowed.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = verify_sync_root_set(&root, &allowed)?;
+        read_under_root(&root, &path).map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 写文件（base64）：先写临时文件再改名，别的设备不会读到半截
 #[cfg(any(mobile, feature = "mobile-preview"))]
 #[tauri::command]
-pub fn sync_fs_write(root: String, path: String, data: String, allowed: State<'_, AllowedSyncRoots>) -> Result<(), String> {
-    let root = verify_sync_root(&root, &allowed)?;
-    write_under_root(&root, &path, &data)
+pub async fn sync_fs_write(root: String, path: String, data: String, allowed: State<'_, AllowedSyncRoots>) -> Result<(), String> {
+    let allowed = allowed.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = verify_sync_root_set(&root, &allowed)?;
+        write_under_root(&root, &path, &data)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 目录下的文件名（不含子目录；iCloud 占位按原名列出）
 #[cfg(any(mobile, feature = "mobile-preview"))]
 #[tauri::command]
-pub fn sync_fs_list(root: String, dir: String, allowed: State<'_, AllowedSyncRoots>) -> Result<Vec<String>, String> {
-    let root = verify_sync_root(&root, &allowed)?;
-    list_under_root(&root, &dir)
+pub async fn sync_fs_list(root: String, dir: String, allowed: State<'_, AllowedSyncRoots>) -> Result<Vec<String>, String> {
+    let allowed = allowed.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = verify_sync_root_set(&root, &allowed)?;
+        list_under_root(&root, &dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(any(mobile, feature = "mobile-preview"))]
 #[tauri::command]
-pub fn sync_fs_remove(root: String, path: String, allowed: State<'_, AllowedSyncRoots>) -> Result<(), String> {
-    let root = verify_sync_root(&root, &allowed)?;
-    remove_under_root(&root, &path)
+pub async fn sync_fs_remove(root: String, path: String, allowed: State<'_, AllowedSyncRoots>) -> Result<(), String> {
+    let allowed = allowed.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = verify_sync_root_set(&root, &allowed)?;
+        remove_under_root(&root, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// iCloud Drive 里 Tibi 的资料库目录（只有 iOS；没登录 iCloud、没开 iCloud Drive 或没有权限时报错）
 #[cfg(any(mobile, feature = "mobile-preview"))]
 #[tauri::command]
-pub fn sync_icloud_root(allowed: State<'_, AllowedSyncRoots>) -> Result<Value, String> {
-    let root = icloud::container_root().ok_or_else(|| "这台设备没有登录 iCloud，或没有打开 iCloud Drive。去系统设置打开，或改用 WebDAV。".to_string())?;
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    lock_or_recover(&allowed.0).insert(canon);
-    Ok(serde_json::json!({ "path": root.to_string_lossy() }))
+pub async fn sync_icloud_root(allowed: State<'_, AllowedSyncRoots>) -> Result<Value, String> {
+    let allowed = allowed.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = icloud::container_root().ok_or_else(|| "这台设备没有登录 iCloud，或没有打开 iCloud Drive。去系统设置打开，或改用 WebDAV。".to_string())?;
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        lock_or_recover(&allowed).insert(canon);
+        Ok(serde_json::json!({ "path": root.to_string_lossy() }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "ios")]
@@ -204,6 +226,13 @@ mod tests {
         assert!(icloud::container_root().is_none());
         let allowed = AllowedSyncRoots::default();
         assert_eq!(verify_sync_root(&root.to_string_lossy(), &allowed).err().as_deref(), Some("permission_denied"));
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        lock_or_recover(&allowed.0).insert(canon_root.clone());
+        // 尚不存在的子目录允许，但包含 .. 的路径（即使目标不存在）必须拒绝
+        let sub = root.join("not-created-yet/sub");
+        assert!(verify_sync_root(&sub.to_string_lossy(), &allowed).is_ok());
+        let escape = root.join("../not-created-outside");
+        assert_eq!(verify_sync_root(&escape.to_string_lossy(), &allowed).err().as_deref(), Some("permission_denied"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

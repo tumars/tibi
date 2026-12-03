@@ -1,23 +1,14 @@
 import type { FeedKind } from '@tibi/core';
-import { saveText } from '../lib/files';
+import { chooseFiles, saveText } from '../lib/files';
 import { tl } from '../lib/i18n';
 import { errorInfo, rpc } from '../rpc';
 import { toast } from '../store/ui';
 
 /** 打开文件选择框读取 OPML / XML 文本（桌面 Tauri WebView 与浏览器均原生支持） */
-export function pickOpmlXml(): Promise<string | undefined> {
-  return new Promise(resolve => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.opml,.xml,text/xml,application/xml';
-    input.onchange = () => {
-      const f = input.files?.[0];
-      if (!f) { resolve(undefined); return; }
-      f.text().then(resolve, () => resolve(undefined));
-    };
-    input.addEventListener('cancel', () => resolve(undefined));
-    input.click();
-  });
+export async function pickOpmlXml(): Promise<string | undefined> {
+  const [f] = await chooseFiles([], false, '.opml,.xml,text/xml,application/xml');
+  if (!f) return undefined;
+  return f.text().catch(() => undefined);
 }
 
 /** 执行 OPML 导入并弹出结果提示 */

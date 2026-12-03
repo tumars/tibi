@@ -3,14 +3,14 @@ import { j, now } from '../../db/driver.js';
 import { uuidv7 } from '../../ids.js';
 import { capability, method, type CapabilityMap, type Ctx, type MethodMap } from '../../rpc/define.js';
 import { TibiError, type FeedKind } from '../../types.js';
-import { WPM } from '../documents/repo.js';
+import { favoriteEpisodeCount, WPM } from '../documents/repo.js';
 import { recordUndo, registerUndo } from '../shared/undo.js';
 import { filterRadioCatalog, loadRadioCatalog } from './catalog.js';
 import { fetchPodcastCharts } from './charts.js';
 import { exportOpmlFeeds, importOpmlFeeds } from './opml.js';
 import { previewPodcast } from './preview.js';
 import { discoverFeeds, isRefreshing, refreshFeeds, searchPodcasts } from './refresh.js';
-import { getFeed, getFeedByUrl, listFeeds, toView, unreadCount, type FeedRow, type FeedView, type ItemState } from './repo.js';
+import { getFeed, getFeedByUrl, getFeedView, listFeeds, toView, unreadCount, type FeedRow, type FeedView, type ItemState } from './repo.js';
 
 /**
  * 订阅（11）与电台（17）：界面用的 feeds.* / podcasts.* 方法和 agent 用的能力。
@@ -21,7 +21,7 @@ export interface FeedItemView {
   id: string; feed_id: string; feed_title: string; feed_kind: FeedKind; feed_artwork_url?: string;
   url: string; title: string; author?: string; published_at?: number;
   excerpt: string; est_level?: string; /** 不知道正文多长时没有（不再按固定词数瞎估） */ est_minutes?: number; state: ItemState;
-  /** 读过（导入过）就有；in_library 表示在书架里，否则是直接读的、不在书架里 */ document_id?: string; in_library?: boolean; comments_url?: string;
+  /** 读过（导入过）就有；in_library 表示在书架里，否则是直接读的、不在书架里 */ document_id?: string; in_library?: boolean; is_favorite?: boolean; media_downloaded?: boolean; comments_url?: string;
   /** 电台单集专属字段 */
   audio_url?: string; audio_mime?: string; audio_bytes?: number; duration_ms?: number;
   has_transcript?: boolean; transcript_url?: string; chapters_url?: string; artwork_url?: string;
@@ -32,7 +32,7 @@ type ItemRow = {
   id: string; feed_id: string; feed_title: string; feed_kind: string; feed_artwork_url: string | null;
   url: string; title: string; author: string | null; published_at: number | null; excerpt: string;
   est_level: string | null; word_count: number | null; doc_words: number | null; state: string;
-  document_id: string | null; shelved: number | null; comments_url: string | null;
+  document_id: string | null; shelved: number | null; is_favorite: number | null; media_path: string | null; comments_url: string | null;
   audio_url: string | null; audio_mime: string | null; audio_bytes: number | null; duration_ms: number | null;
   transcript_url: string | null; chapters_url: string | null; artwork_url: string | null;
   season: number | null; episode: number | null;
@@ -40,7 +40,7 @@ type ItemRow = {
 
 const ITEM_SELECT = `SELECT i.id, i.feed_id, f.title AS feed_title, f.kind AS feed_kind, f.artwork_url AS feed_artwork_url,
   i.url, i.title, i.author, i.published_at, i.excerpt, i.est_level, i.word_count, d.word_count AS doc_words,
-  i.state, d.id AS document_id, d.shelved, i.comments_url,
+  i.state, d.id AS document_id, d.shelved, d.is_favorite, d.media_path, i.comments_url,
   i.audio_url, i.audio_mime, i.audio_bytes, i.duration_ms, i.transcript_url, i.chapters_url, i.artwork_url, i.season, i.episode
   FROM feed_items i JOIN feeds f ON f.id = i.feed_id AND f.deleted_at IS NULL LEFT JOIN documents d ON d.id = i.document_id AND d.deleted_at IS NULL`;
 
@@ -58,7 +58,7 @@ function toItem(r: ItemRow): FeedItemView {
     ...(r.feed_artwork_url ? { feed_artwork_url: r.feed_artwork_url } : {}),
     url: r.url, title: r.title, ...(r.author ? { author: r.author } : {}), ...(r.published_at ? { published_at: r.published_at } : {}),
     excerpt: r.excerpt, ...(r.est_level ? { est_level: r.est_level } : {}), ...(minutes ? { est_minutes: minutes } : {}), state: r.state as ItemState,
-    ...(r.document_id ? { document_id: r.document_id, in_library: Number(r.shelved) === 1 } : {}),
+    ...(r.document_id ? { document_id: r.document_id, in_library: Number(r.shelved) === 1, is_favorite: Number(r.is_favorite) === 1, media_downloaded: !!r.media_path } : {}),
     ...(r.comments_url ? { comments_url: r.comments_url } : {}),
     ...(r.audio_url ? { audio_url: r.audio_url } : {}),
     ...(r.audio_mime ? { audio_mime: r.audio_mime } : {}),
@@ -73,7 +73,7 @@ function toItem(r: ItemRow): FeedItemView {
 }
 
 /** as_of：翻页时按第一页那一刻的样子算——之后才进来的条目不算，之后才看过的仍算未读，免得往后翻时错位 */
-async function listItems(ctx: Ctx, p: { kind?: FeedKind; feed_id?: string; folder?: string; filter?: 'unread' | 'all' | 'saved' | 'transcript'; cursor?: string; limit?: number; as_of?: number }) {
+async function listItems(ctx: Ctx, p: { kind?: FeedKind; feed_id?: string; folder?: string; filter?: 'unread' | 'all' | 'saved' | 'transcript' | 'favorite'; cursor?: string; limit?: number; as_of?: number }) {
   const where = ['i.deleted_at IS NULL'];
   const args: (string | number)[] = [];
   if (p.feed_id) { where.push('i.feed_id = ?'); args.push(p.feed_id); }
@@ -86,12 +86,27 @@ async function listItems(ctx: Ctx, p: { kind?: FeedKind; feed_id?: string; folde
   if (p.as_of) { where.push('i.created_at <= ?'); args.push(p.as_of); }
   if (filter === 'unread' && p.as_of) { where.push("(i.state = 'new' OR (i.state != 'dismissed' AND i.seen_at >= ?))"); args.push(p.as_of); }
   else if (filter === 'transcript') where.push("i.transcript_url IS NOT NULL AND i.state != 'dismissed'");
+  else if (filter === 'favorite') where.push('d.is_favorite = 1');
   else where.push(filter === 'unread' ? "i.state = 'new'" : filter === 'saved' ? 'd.shelved = 1' : "i.state != 'dismissed'");
   const limit = p.limit ?? 30; const offset = Number(p.cursor ?? 0) || 0;
   const rows = await ctx.db.all<ItemRow>(`${ITEM_SELECT} WHERE ${where.join(' AND ')} ORDER BY COALESCE(i.published_at, i.created_at) DESC, i.id DESC LIMIT ? OFFSET ?`, [...args, limit + 1, offset]);
   // 总数给翻页用
   const count = await ctx.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM (${ITEM_SELECT} WHERE ${where.join(' AND ')})`, args);
-  return { items: rows.slice(0, limit).map(toItem), total: Number(count?.n ?? 0), ...(rows.length > limit ? { next_cursor: String(offset + limit) } : {}) };
+  const pageRows = rows.slice(0, limit);
+  if (ctx.platform.mediaExists) {
+    const staleDocIds: string[] = [];
+    await Promise.all(pageRows.map(async (r, idx) => {
+      if (r.document_id && r.media_path && !(await ctx.platform.mediaExists!(r.media_path))) {
+        staleDocIds.push(r.document_id);
+        pageRows[idx] = { ...r, media_path: null };
+      }
+    }));
+    if (staleDocIds.length) {
+      const t = now();
+      for (const did of staleDocIds) await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE id = ?', [t, did]);
+    }
+  }
+  return { items: pageRows.map(toItem), total: Number(count?.n ?? 0), ...(rows.length > limit ? { next_cursor: String(offset + limit) } : {}) };
 }
 
 async function addFeed(ctx: Ctx, p: { url: string; title?: string; folder?: string; kind?: FeedKind }): Promise<FeedView> {
@@ -115,7 +130,7 @@ async function addFeed(ctx: Ctx, p: { url: string; title?: string; folder?: stri
   }
   ctx.events.emit('data.changed', { table: 'feeds', ids: [row.id] });
   await refreshFeeds(ctx, { feed_ids: [row.id], force: true }).catch(() => undefined);
-  return (await listFeeds(ctx.db)).find(f => f.id === row!.id) ?? toView(row);
+  return (await getFeedView(ctx.db, row.id)) ?? toView(row);
 }
 
 async function removeFeed(ctx: Ctx, id: string) {
@@ -231,7 +246,7 @@ async function updateFeed(ctx: Ctx, p: { id: string; title?: string; folder?: st
   if (p.enabled !== undefined) await ctx.db.run('UPDATE feeds SET enabled = ?, next_fetch_at = CASE WHEN ? = 1 THEN NULL ELSE next_fetch_at END, updated_at = ? WHERE id = ?', [p.enabled ? 1 : 0, p.enabled ? 1 : 0, t, f.id]);
   ctx.events.emit('data.changed', { table: 'feeds', ids: [f.id] });
   if (p.enabled && !f.enabled) void refreshFeeds(ctx, { feed_ids: [f.id] }).catch(() => undefined);
-  return (await listFeeds(ctx.db)).find(x => x.id === f.id)!;
+  return (await getFeedView(ctx.db, f.id))!;
 }
 
 export const feedsMethods: MethodMap = {
@@ -242,12 +257,12 @@ export const feedsMethods: MethodMap = {
   'feeds.remove': method(Type.Object({ id: Type.String({ minLength: 1 }) }), async (p, ctx) => removeFeed(ctx, p.id), '删订阅（可撤销）'),
   'feeds.refresh': method(Type.Object({ feed_ids: Type.Optional(Type.Array(Type.String())), kind: Type.Optional(FEED_KIND), force: Type.Optional(Type.Boolean()) }), async (p, ctx) => refreshFeeds(ctx, p), '抓到点的源；force：不管到没到点'),
   'feeds.auto': method(Type.Object({}), async (_p, ctx) => (await autoRefreshOn(ctx) ? refreshFeeds(ctx) : { feeds: 0, not_modified: 0, new_items: 0, failed: 0 }), '定时调用：自动刷新开着才抓'),
-  'feeds.status': method(Type.Object({}), async (_p, ctx) => ({ unread: await unreadCount(ctx.db, 'article'), radio_unread: await unreadCount(ctx.db, 'podcast'), refreshing: isRefreshing(), auto_refresh: await autoRefreshOn(ctx) }), '未读数（订阅与电台侧栏角标）、是否正在刷新、自动刷新开关'),
+  'feeds.status': method(Type.Object({}), async (_p, ctx) => ({ unread: await unreadCount(ctx.db, 'article'), radio_unread: await unreadCount(ctx.db, 'podcast'), radio_favorites: await favoriteEpisodeCount(ctx.db), refreshing: isRefreshing(), auto_refresh: await autoRefreshOn(ctx) }), '未读数（订阅与电台侧栏角标）、电台收藏数、是否正在刷新、自动刷新开关'),
   'feeds.configure': method(Type.Object({ auto_refresh: Type.Boolean() }), async (p, ctx) => {
     await ctx.db.run('INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', [AUTO_KEY, j.str(p.auto_refresh), now()]);
     return { auto_refresh: p.auto_refresh };
   }, '自动刷新订阅（本机设置）'),
-  'feeds.items': method(Type.Object({ kind: Type.Optional(FEED_KIND), feed_id: Type.Optional(Type.String()), folder: Type.Optional(Type.String()), filter: Type.Optional(Type.Union([Type.Literal('unread'), Type.Literal('all'), Type.Literal('saved'), Type.Literal('transcript')])), cursor: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), as_of: Type.Optional(Type.Integer()) }), async (p, ctx) => listItems(ctx, p), '条目列表，按发布时间倒序'),
+  'feeds.items': method(Type.Object({ kind: Type.Optional(FEED_KIND), feed_id: Type.Optional(Type.String()), folder: Type.Optional(Type.String()), filter: Type.Optional(Type.Union([Type.Literal('unread'), Type.Literal('all'), Type.Literal('saved'), Type.Literal('transcript'), Type.Literal('favorite')])), cursor: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), as_of: Type.Optional(Type.Integer()) }), async (p, ctx) => listItems(ctx, p), '条目列表，按发布时间倒序'),
   'feeds.mark': method(Type.Object({ ids: Type.Optional(Type.Array(Type.String())), feed_id: Type.Optional(Type.String()), kind: Type.Optional(FEED_KIND), all: Type.Optional(Type.Boolean()), state: Type.Union([Type.Literal('seen'), Type.Literal('dismissed'), Type.Literal('new')]) }), async (p, ctx) => markItems(ctx, p), '标已读 / 不感兴趣（可撤销）/ 改回未读'),
   'feeds.importOpml': method(Type.Object({ xml: Type.String({ minLength: 1, maxLength: 2_000_000 }), kind: Type.Optional(FEED_KIND), folder: Type.Optional(Type.String({ maxLength: 40 })) }), async (p, ctx) => importOpmlFeeds(ctx, p), '导入 OPML 2.0 订阅列表（单次上限 100 条，去重后后台刷新）'),
   'feeds.exportOpml': method(Type.Object({ kind: Type.Optional(FEED_KIND) }), async (p, ctx) => exportOpmlFeeds(ctx, p.kind), '导出当前订阅 / 电台为 OPML 2.0 XML'),
@@ -279,6 +294,7 @@ export const feedsCapabilities: CapabilityMap = {
     name: 'discover_feeds', description: '给网站或 Apple Podcasts 地址，找出它可以订阅的 RSS / Atom / 播客源（不订阅）', perm: 'read', mcp: false,
     params: Type.Object({ url: Type.String({ minLength: 1 }) }),
     async run(p, ctx) { return discoverFeeds(ctx, p.url); },
+    chosenUrl: p => p.url,
   }),
   search_podcasts: capability({
     name: 'search_podcasts', description: '按关键词搜索全球播客电台，返回节目名、作者、RSS 地址与集数', perm: 'read', mcp: false,
@@ -318,6 +334,7 @@ export const feedsCapabilities: CapabilityMap = {
         })),
       };
     },
+    chosenUrl: p => p.url,
   }),
   manage_feed: capability({
     name: 'manage_feed', description: '管理订阅和电台：add 给网站或订阅地址（网站有多个订阅时返回候选、不加，用 ask_user 问用户选哪个）；remove / toggle 用 list_feeds 里的 id', perm: 'confirm', mcp: false,
@@ -336,5 +353,6 @@ export const feedsCapabilities: CapabilityMap = {
       if (p.toggle) { const f: FeedRow | undefined = await byIdOrUrl(p.toggle.id); if (!f) throw new TibiError('not_found', '没有这个订阅'); await updateFeed(ctx, { id: f.id, enabled: p.toggle.enabled }); return { status: 'updated' as const }; }
       return { status: 'noop' as const };
     },
+    chosenUrl: p => p.add?.url,
   }),
 };

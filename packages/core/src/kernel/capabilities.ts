@@ -21,9 +21,12 @@ import { streaks } from '../domain/stats/methods.js';
 const TOOL_RESULT_MAX = 16_000;
 
 /** 读过不可信内容后必须审批的外联能力（05 §8）；web_search 不用审批 */
-const EXTERNAL = new Set(['fetch_url']);
-/** 结果带外部文本（网页、订阅、导入的正文和原句）的能力：调用后这一轮记为读过不可信内容 */
-const UNTRUSTED_RESULT = new Set(['fetch_url', 'web_search', 'search_feeds', 'get_document', 'search_documents', 'get_term', 'get_term_contexts']);
+const EXTERNAL = new Set(['fetch_url', 'discover_feeds', 'preview_podcast']);
+/** 结果带外部文本（网页、订阅、播客元数据、导入的正文和原句）的能力：调用后这一轮记为读过不可信内容 */
+const UNTRUSTED_RESULT = new Set([
+  'fetch_url', 'web_search', 'search_feeds', 'discover_feeds', 'search_podcasts', 'preview_podcast', 'list_radio_catalog',
+  'get_document', 'search_documents', 'get_term', 'get_term_contexts', 'compare_words', 'create_quiz',
+]);
 /** 这些能力是技能内部调度用的，不暴露给 MCP */
 export const INTERNAL_CAPABILITIES = new Set(['run_skill', 'tool_search', 'ask_user']);
 

@@ -88,4 +88,21 @@ describe('画像与设置', () => {
     const del2 = await core.call<{ ok: boolean; secret_ref?: string }>('providers.delete', { id: llm.id });
     expect(del2.secret_ref).toBe('provider.api-siliconflow-cn.llm');
   });
+
+  it('providers.test 允许 Ollama 不填 API Key；settings.get 不返回 radio.catalog.cache 大缓存', async () => {
+    const { core } = await makeReviewCore();
+    const ollama = await core.call<Provider>('providers.upsert', {
+      provider: { kind: 'llm', name: 'Ollama', protocol: 'ollama', base_url: 'http://127.0.0.1:11434/v1', auth: 'api_key', tier: 'fast', model: 'qwen2.5', is_default: true },
+    });
+    const res = await core.call<{ ok: boolean; error?: string }>('providers.test', { id: ollama.id });
+    expect(res.ok).toBe(false);
+    expect(res.error).not.toContain('API Key');
+
+    await core.call('settings.set', { patch: { 'radio.catalog.cache': { big: true }, 'reader.font_size': 18 } });
+    const all = await core.call<Record<string, unknown>>('settings.get', {});
+    expect(all['reader.font_size']).toBe(18);
+    expect(all).not.toHaveProperty('radio.catalog.cache');
+    const explicit = await core.call<Record<string, unknown>>('settings.get', { keys: ['radio.catalog.cache'] });
+    expect(explicit['radio.catalog.cache']).toEqual({ big: true });
+  });
 });

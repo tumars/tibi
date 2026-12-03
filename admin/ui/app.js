@@ -236,30 +236,42 @@ async function loadNotices() {
   if (data.remoteError) showError(new Error('线上公告读取失败：' + data.remoteError));
 }
 let pollInFlight = null;
+let lastJobsJson = '';
+let pollTimer = null;
+function scheduleNextPoll(hasRunning) {
+  clearTimeout(pollTimer);
+  if (document.hidden) return;
+  pollTimer = setTimeout(() => { pollJobs().catch(showError); }, hasRunning ? 2000 : 10_000);
+}
 function pollJobs() {
   if (pollInFlight) return pollInFlight;
   pollInFlight = (async () => {
     const previouslyRunning = state.jobs.some(job => job.status === 'running');
     const jobs = await api('jobs'); state.jobs = jobs;
-    const open = new Set([...document.querySelectorAll('.job[open]')].map(node => node.dataset.id));
-    const container = $('#jobs'); container.replaceChildren();
-    for (const job of jobs) {
-      const detail = el('details', undefined, 'job'); detail.dataset.id = job.id;
-      detail.open = open.has(job.id) || job.status === 'running';
-      const summary = el('summary'); summary.append(el('span', { running: '进行中', succeeded: '已完成', failed: '未完成' }[job.status], 'badge ' +
-        { running: 'running', succeeded: 'success', failed: 'failed' }[job.status]),
-      el('span', job.title, 'job-name'), el('span', date(job.started), 'job-date'), el('span', '⌄', 'muted'));
-      detail.append(summary, el('pre', job.lines.join('\n') || '正在开始…')); container.append(detail);
-    }
-    if (!jobs.length) container.append(el('div', '暂无后台任务记录。', 'empty'));
     const running = jobs.find(job => job.status === 'running');
-    $('#running-status').textContent = running ? '任务执行中' : '空闲'; $('#running-status').className = 'badge' + (running ? ' running' : '');
-    syncButtons();
+    const snap = JSON.stringify(jobs);
+    if (snap !== lastJobsJson) {
+      lastJobsJson = snap;
+      const open = new Set([...document.querySelectorAll('.job[open]')].map(node => node.dataset.id));
+      const container = $('#jobs'); container.replaceChildren();
+      for (const job of jobs) {
+        const detail = el('details', undefined, 'job'); detail.dataset.id = job.id;
+        detail.open = open.has(job.id) || job.status === 'running';
+        const summary = el('summary'); summary.append(el('span', { running: '进行中', succeeded: '已完成', failed: '未完成' }[job.status], 'badge ' +
+          { running: 'running', succeeded: 'success', failed: 'failed' }[job.status]),
+        el('span', job.title, 'job-name'), el('span', date(job.started), 'job-date'), el('span', '⌄', 'muted'));
+        detail.append(summary, el('pre', job.lines.join('\n') || '正在开始…')); container.append(detail);
+      }
+      if (!jobs.length) container.append(el('div', '暂无后台任务记录。', 'empty'));
+      $('#running-status').textContent = running ? '任务执行中' : '空闲'; $('#running-status').className = 'badge' + (running ? ' running' : '');
+      syncButtons();
+    }
     if (previouslyRunning && !running) {
       await loadStatus();
       if (state.page === 'storage') await loadStorage();
       if (state.page === 'notices' && !state.dirty) await loadNotices();
     }
+    scheduleNextPoll(!!running);
   })().finally(() => { pollInFlight = null; });
   return pollInFlight;
 }
@@ -374,4 +386,7 @@ document.addEventListener('click', event => { if (pinnedTip && !tipPop?.contains
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && pinnedTip) hideTip(); });
 
 await Promise.all([loadStatus(), pollJobs()]).catch(showError);
-setInterval(() => { if (!document.hidden) pollJobs().catch(showError); }, 2000);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(pollTimer);
+  else pollJobs().catch(showError);
+});

@@ -1,7 +1,7 @@
 import type { Status, Term, TermContext, TermDetail, Undo } from '@tibi/core';
 import { Star, X } from 'lucide-react';
 import { SpeakButtons, speakWith } from '../components/Speak';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { Empty } from '../components/Empty';
 import { Menu } from '../components/Menu';
@@ -32,14 +32,27 @@ export function Words() {
   const [view, setView] = useState<View>((VIEWS.find(v => v.key === params.get('view'))?.key) ?? 'all');
   const [sub, setSub] = useState<View>('known');
   const [q, setQ] = useState('');
+  const [dq, setDq] = useState('');
   const [items, setItems] = useState<Term[]>();
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [detail, setDetail] = useState<TermDetail>();
+  const loadSeq = useRef(0);
+
+  useEffect(() => {
+    if (!q) { setDq(''); return; }
+    const t = setTimeout(() => setDq(q), 200);
+    return () => clearTimeout(t);
+  }, [q]);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     const v = view === 'known' ? sub : view;
-    try { const r = await rpc.call('terms.list', { view: v, q: q || undefined, limit: 200 }); setItems(r.items); setCounts(r.counts ?? {}); } catch { setItems([]); }
-  }, [view, sub, q]);
+    try {
+      const r = await rpc.call('terms.list', { view: v, q: dq || undefined, limit: 200 });
+      if (seq !== loadSeq.current) return;
+      setItems(r.items); setCounts(r.counts ?? {});
+    } catch { if (seq === loadSeq.current) setItems([]); }
+  }, [view, sub, dq]);
   useEffect(() => { void load(); return rpc.on('data.changed', d => { if (d.table === 'terms' || d.table === 'cards') void load(); }); }, [load]);
 
   // 导出 / 导入（M3）：导出生成文本后另存为；导入读选中的文件

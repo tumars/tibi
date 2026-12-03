@@ -40,6 +40,7 @@ export interface DocumentSummary {
   episode?: { media_url?: string; media_path?: string; duration_ms?: number; playback_ms: number; transcript_source?: TranscriptSource };
   status: 'processing' | 'ready' | 'failed'; ai_status: AiStatus;
   /** 在书架里；从订阅/电台里直接读的是 false（11 §5.2、17 §1） */ shelved: boolean;
+  /** 已收藏（长期保留；电台单集收藏后本地音频不受自动缓存清理） */ is_favorite: boolean;
   excerpt: string; cover_path?: string; added_at: Ts; opened_at?: Ts; finished_at?: Ts;
 }
 export interface Document extends DocumentSummary {
@@ -106,7 +107,7 @@ export interface QueueItem {
   step: number; card_id: Id; term: Term; card_type: CardType; is_new: boolean; last_review?: Ts;
   intro: boolean; retry: 0 | 1 | 2; self_rated: boolean;
   options?: { id: string; text: string; from?: string }[];
-  context: { id: Id; sentence: string; answer: string[]; surface?: string; translation: string; document_title?: string; document_id?: Id; source: 'article' | 'dictionary' };
+  context: { id: Id; sentence_id?: Id; sentence: string; answer: string[]; surface?: string; translation: string; document_title?: string; document_id?: Id; source: 'article' | 'dictionary' };
   hint?: string; note?: string;
   /** 本步的作答结果（续上会话时回显） */
   result?: { correct: boolean; rating?: Rating; answered_at: Ts };

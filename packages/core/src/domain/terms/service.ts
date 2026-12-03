@@ -39,7 +39,7 @@ export async function touchOnLookup(db: Database, _dict: Dict, lemma: string, _d
 export interface StatusChange { id: string; from: Status; from_source: string; in_wordbook: number; card_suspended: number | null }
 
 /** 改熟练度（terms.setStatus、mark_term）：5 / 97 / 98 暂停卡片，97 不建卡；0–4 加入生词本并建卡 */
-export async function applyStatus(ctx: Ctx, ids: string[], status: Status, source: string, document_id: string | null = null): Promise<{ changed: number; undo: Undo; changes: StatusChange[] }> {
+export async function applyStatus(ctx: Ctx, ids: string[], status: Status, source: string, document_id: string | null = null, opts: { recordAudit?: boolean } = {}): Promise<{ changed: number; undo: Undo; changes: StatusChange[] }> {
   const db = ctx.db;
   const changes: StatusChange[] = [];
   await db.transaction(async tx => {
@@ -59,7 +59,9 @@ export async function applyStatus(ctx: Ctx, ids: string[], status: Status, sourc
       }
     }
   });
-  const undo = await recordUndo(db, ctx, { tool: 'terms.setStatus', args: { ids, status, source }, undo_payload: { changes } });
+  const undo = opts.recordAudit === false
+    ? { undo_id: '', expires_at: 0 }
+    : await recordUndo(db, ctx, { tool: 'terms.setStatus', args: { ids, status, source }, undo_payload: { changes } });
   if (changes.length) {
     ctx.events.emit('data.changed', { table: 'terms', ids: changes.map(c => c.id) });
     ctx.events.emit('data.changed', { table: 'cards', ids: changes.map(c => c.id) });
@@ -94,11 +96,11 @@ export async function markTerm(ctx: Ctx, text: string, status: Status, sentence_
   }
   if (status >= 0 && status <= 4) {
     if (existing?.deleted_at) await ctx.db.run('UPDATE terms SET deleted_at = NULL, in_wordbook = 0, updated_at = ? WHERE id = ?', [now(), existing.id]);
-    // 马上要改到点的那一档：先建时不记"生词"那条历史（term_status_log 只追加，记了就删不掉）
-    const added = await addWords(ctx, [{ text: raw, sentence_id, ...(status !== 0 ? { skipLog: true } : {}) }]);
+    // 马上要改到点的那一档：先建时不记"生词"那条历史（term_status_log 只追加，记了就删不掉），也不产生冗余中间审计记录
+    const added = await addWords(ctx, [{ text: raw, sentence_id, ...(status !== 0 ? { skipLog: true } : {}) }], { recordAudit: false });
     const term = added.created[0] ?? added.existed[0];
     if (!term) throw new TibiError('not_found', '找不到这个词');
-    if (status !== 0) await applyStatus(ctx, [term.id], status, source);
+    if (status !== 0) await applyStatus(ctx, [term.id], status, source, null, { recordAudit: false });
     const undo = await recordUndo(ctx.db, ctx, { tool: 'terms.mark', args: { text, status }, undo_payload: { id: term.id } });
     return { term: (await getTerm(ctx.db, term.id))!, undo };
   }
@@ -126,7 +128,7 @@ registerUndo<{ id: string }>('terms.mark', async (p, ctx) => {
 });
 
 /** 生词本"添加"（terms.add / add_to_wordbook）：查词典补释义，用词典例句做语境 */
-export async function addWords(ctx: Ctx, entries: { text: string; meaning?: string; sentence_id?: string; /** 调用方随后会改状态并记历史 */ skipLog?: boolean }[]): Promise<{ created: TermRow[]; existed: TermRow[]; undo: Undo }> {
+export async function addWords(ctx: Ctx, entries: { text: string; meaning?: string; sentence_id?: string; /** 调用方随后会改状态并记历史 */ skipLog?: boolean }[], opts: { recordAudit?: boolean } = {}): Promise<{ created: TermRow[]; existed: TermRow[]; undo: Undo }> {
   const created: TermRow[] = []; const existed: TermRow[] = [];
   const profile = await readProfile(ctx.db);
   await ctx.db.transaction(async tx => {
@@ -165,7 +167,9 @@ export async function addWords(ctx: Ctx, entries: { text: string; meaning?: stri
       created.push(term);
     }
   });
-  const undo = await recordUndo(ctx.db, ctx, { tool: 'terms.add', args: { entries }, undo_payload: { ids: created.map(t => t.id) } });
+  const undo = opts.recordAudit === false
+    ? { undo_id: '', expires_at: 0 }
+    : await recordUndo(ctx.db, ctx, { tool: 'terms.add', args: { entries }, undo_payload: { ids: created.map(t => t.id) } });
   if (created.length) ctx.events.emit('data.changed', { table: 'terms', ids: created.map(t => t.id) });
   return { created, existed, undo };
 }
@@ -277,9 +281,11 @@ export async function setContextMeaning(db: Database, term_id: string, sentence_
  */
 export async function cacheSentenceMeaning(db: Database, sentence_id: string, lemma: string, meaning: string): Promise<void> {
   const t = now();
-  const row = await db.get<{ id: string; output: string }>("SELECT id, output FROM ai_results WHERE scope = 'sentence' AND target_id = ? AND task = 'context_meanings' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1", [sentence_id]);
-  if (row) { await db.run('UPDATE ai_results SET output = ?, updated_at = ? WHERE id = ?', [j.str({ ...j.parse<Record<string, string>>(row.output, {}), [lemma]: meaning }), t, row.id]); return; }
-  await db.run("INSERT OR REPLACE INTO ai_results(id, scope, target_id, task, prompt_version, model, output, created_at, updated_at, deleted_at) VALUES (?, 'sentence', ?, 'context_meanings', '1', 'lookup', ?, ?, ?, NULL)", [uuidv7(), sentence_id, j.str({ [lemma]: meaning }), t, t]);
+  await db.transaction(async tx => {
+    const row = await tx.get<{ id: string; output: string }>("SELECT id, output FROM ai_results WHERE scope = 'sentence' AND target_id = ? AND task = 'context_meanings' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1", [sentence_id]);
+    if (row) { await tx.run('UPDATE ai_results SET output = ?, updated_at = ? WHERE id = ?', [j.str({ ...j.parse<Record<string, string>>(row.output, {}), [lemma]: meaning }), t, row.id]); return; }
+    await tx.run("INSERT OR REPLACE INTO ai_results(id, scope, target_id, task, prompt_version, model, output, created_at, updated_at, deleted_at) VALUES (?, 'sentence', ?, 'context_meanings', '1', 'lookup', ?, ?, ?, NULL)", [uuidv7(), sentence_id, j.str({ [lemma]: meaning }), t, t]);
+  });
 }
 
 /** 语境释义缓存：先看 term_contexts，再看内置示例预生成的 ai_results（scope = sentence, task = context_meanings） */

@@ -56,6 +56,7 @@ export interface UpdateState {
   setMode(mode: UpdateMode): void;
   openModal(): void;
   closeModal(): void;
+  openOrCheck(): void;
   openWhatsNew(version: string, notes?: string): void;
   closeWhatsNew(): void;
   dismissPill(): void;
@@ -134,6 +135,12 @@ export const useUpdate = create<UpdateState>((set, get) => ({
 
   closeModal() {
     set({ modalOpen: false });
+  },
+
+  openOrCheck() {
+    const st = get();
+    if (st.phase === 'available' || st.phase === 'downloading' || st.phase === 'ready' || st.phase === 'backup_failed') st.openModal();
+    else void st.check({ manual: true, openModal: true });
   },
 
   openWhatsNew(version, notes) {
@@ -353,11 +360,13 @@ export function startUpdatePolling(): () => void {
   let stopped = false;
 
   const tick = async () => {
-    if (stopped || !shouldAutoCheck()) return;
+    const phaseBefore = useUpdate.getState().phase;
+    if (stopped || !shouldAutoCheck() || phaseBefore === 'ready' || BUSY_PHASES.has(phaseBefore)) return;
     const before = Date.now();
     await useUpdate.getState().check({ manual: false });
-    // 检查失败时 lastCheckedAt 没更新，安排一次温和退避重试
-    if (!stopped && shouldAutoCheck(before) && !retryTimer) {
+    const phaseAfter = useUpdate.getState().phase;
+    // 检查失败时 lastCheckedAt 没更新，安排一次温和退避重试；已就绪或正在忙时绝不空转重试
+    if (!stopped && phaseAfter !== 'ready' && !BUSY_PHASES.has(phaseAfter) && shouldAutoCheck(before) && !retryTimer) {
       retryTimer = setTimeout(() => {
         retryTimer = undefined;
         void tick();
@@ -372,15 +381,15 @@ export function startUpdatePolling(): () => void {
   };
   const onOnline = () => { void tick(); };
 
-  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
-  if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onVisible);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('online', onOnline);
 
   return () => {
     stopped = true;
     clearTimeout(first);
     clearInterval(hourly);
     if (retryTimer) clearTimeout(retryTimer);
-    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
-    if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onVisible);
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('online', onOnline);
   };
 }

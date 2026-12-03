@@ -2,6 +2,7 @@ import type { Document, Sentence } from '@tibi/core';
 import { create } from 'zustand';
 import { trackUsage } from '../lib/analytics';
 import { tl } from '../lib/i18n';
+import { resolveImageSrc } from '../lib/imageSrc';
 import { resolveMediaSrc } from '../lib/mediaSrc';
 import { rpc } from '../rpc';
 
@@ -23,6 +24,10 @@ interface AudioState {
   mediaPath?: string;
   mediaUrl?: string;
   src?: string;
+  /** 仅本地音频已下载且可读时为 true；未下载不能播放 */
+  downloaded: boolean;
+  /** 本机音频文件读取报错，需重新下载 */
+  localBroken: boolean;
   playing: boolean;
   loading: boolean;
   error?: string;
@@ -38,6 +43,7 @@ interface AudioState {
   revealedIds: string[];
 
   loadEpisode(doc: Document, sentences?: Sentence[]): void;
+  clearLocalBroken(mediaPath?: string): void;
   updateSentences(docId: string, sentences: Sentence[]): void;
   play(): void;
   pause(): void;
@@ -148,16 +154,16 @@ function audio(): HTMLAudioElement {
     if (!el?.getAttribute('src')) return;
     const st = useAudio.getState();
     if (!st.docId) return;
-    // 本地缓存打不开时记录失效源并自动回退到远程流式地址，保留原进度与播放意图
-    if (st.src && st.mediaUrl && st.src !== st.mediaUrl) {
-      failedLocalSrcs.add(st.src);
-      const shouldResume = st.playing || pendingAutoPlay;
-      useAudio.setState({ src: st.mediaUrl, error: undefined, loading: true });
-      applySource(el, st.mediaUrl, st.rate, st.currentMs, shouldResume);
-      return;
-    }
+    // 本地音频文件损坏或被删除：不回退远程流式播放，标记失效并提示重新下载
+    if (st.src) failedLocalSrcs.add(st.src);
+    clearGap();
+    pausedByLookup = false;
     pendingAutoPlay = false;
-    useAudio.setState({ playing: false, loading: false, error: tl('音频暂时无法播放，请检查网络或稍后再试') });
+    loadedSrc = undefined;
+    el.pause();
+    el.removeAttribute('src');
+    el.load();
+    useAudio.setState({ src: undefined, downloaded: false, localBroken: true, playing: false, loading: false, error: tl('本地音频文件无法播放，请重新下载') });
   });
   el.addEventListener('timeupdate', () => {
     const ms = Math.round(el!.currentTime * 1000);
@@ -257,54 +263,84 @@ function findLineAt(lines: TimedLine[], ms: number): TimedLine | undefined {
   return ans >= 0 ? lines[ans] : lines[0];
 }
 
+let mediaSessionBound = false;
 function syncMediaSession(st: Pick<AudioState, 'title' | 'author' | 'cover'>) {
   if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
   try {
+    const artworkUrl = st.cover ? resolveImageSrc(st.cover) : undefined;
     navigator.mediaSession.metadata = new MediaMetadata({
       title: st.title,
       artist: st.author || 'Tibi Radio',
-      ...(st.cover ? { artwork: [{ src: st.cover }] } : {}),
+      ...(artworkUrl ? { artwork: [{ src: artworkUrl }] } : {}),
     });
-    navigator.mediaSession.setActionHandler('play', () => useAudio.getState().play());
-    navigator.mediaSession.setActionHandler('pause', () => useAudio.getState().pause());
-    navigator.mediaSession.setActionHandler('seekbackward', () => useAudio.getState().skip(-5000));
-    navigator.mediaSession.setActionHandler('seekforward', () => useAudio.getState().skip(5000));
-    navigator.mediaSession.setActionHandler('previoustrack', () => useAudio.getState().jumpSentence(-1));
-    navigator.mediaSession.setActionHandler('nexttrack', () => useAudio.getState().jumpSentence(1));
+    if (!mediaSessionBound) {
+      mediaSessionBound = true;
+      navigator.mediaSession.setActionHandler('play', () => useAudio.getState().play());
+      navigator.mediaSession.setActionHandler('pause', () => useAudio.getState().pause());
+      navigator.mediaSession.setActionHandler('seekbackward', () => useAudio.getState().skip(-5000));
+      navigator.mediaSession.setActionHandler('seekforward', () => useAudio.getState().skip(5000));
+      navigator.mediaSession.setActionHandler('previoustrack', () => useAudio.getState().jumpSentence(-1));
+      navigator.mediaSession.setActionHandler('nexttrack', () => useAudio.getState().jumpSentence(1));
+    }
   } catch { /* 忽略不支持的浏览器 */ }
 }
 
 export const useAudio = create<AudioState>((set, get) => ({
-  title: '', playing: false, loading: false, currentMs: 0, durationMs: 0, rate: readRate(),
+  title: '', downloaded: false, localBroken: false, playing: false, loading: false, currentMs: 0, durationMs: 0, rate: readRate(),
   lines: [], abLoop: {}, gapSec: 0, blindMode: false, revealedIds: [],
+
+  clearLocalBroken(mediaPath) {
+    const resolved = mediaPath ? resolveMediaSrc(mediaPath) : undefined;
+    if (resolved) failedLocalSrcs.delete(resolved);
+    else failedLocalSrcs.clear();
+    const st = get();
+    if (st.localBroken && (!mediaPath || st.mediaPath === mediaPath)) {
+      set({ localBroken: false, error: undefined });
+    }
+  },
 
   loadEpisode(doc, sentences) {
     if (doc.kind !== 'episode' || !doc.episode) return;
     const prev = get();
     const ep = doc.episode;
+    // 严格遵守“未下载不能播放”：仅解析本地已下载的 media_path，不回退远程 media_url 流式播放
     const localSrc = ep.media_path ? resolveMediaSrc(ep.media_path) : undefined;
-    // 同一集刚完成新的本地缓存下载时解除旧的失败标记，让修好的缓存能重新生效
+    // 同一集刚完成新的本地下载时解除旧的失败标记，让修好的本地文件重新生效
     if (prev.docId === doc.id && !prev.mediaPath && ep.media_path && localSrc) {
       failedLocalSrcs.delete(localSrc);
     }
-    const nextSrc = localSrc && !failedLocalSrcs.has(localSrc)
-      ? localSrc
-      : resolveMediaSrc(undefined, ep.media_url);
+    const localBroken = Boolean(localSrc && failedLocalSrcs.has(localSrc));
+    const downloaded = Boolean(localSrc && !localBroken);
+    const nextSrc = downloaded ? localSrc : undefined;
     const lines = sentences ? extractLines(sentences) : prev.docId === doc.id ? prev.lines : [];
 
-    // 同一集（比如后台静默缓存刚刚完成，media_path 出现了）：不中断播放，仅刷新元数据与逐字稿
+    // 同一集刷新元数据、逐字稿或下载状态
     if (prev.docId === doc.id) {
       const patch: Partial<AudioState> = {
         title: doc.title, author: doc.author, cover: doc.cover_path,
         mediaPath: ep.media_path, mediaUrl: ep.media_url,
+        downloaded, localBroken,
         ...(ep.duration_ms && !prev.durationMs ? { durationMs: ep.duration_ms } : {}),
         ...(sentences ? { lines, activeSentenceId: findLineAt(lines, prev.currentMs)?.id } : {}),
       };
-      // 如果之前没源现在有了，或者真正处于静止暂停态（非查词暂停、非句间停顿）且刚拿到本地缓存，再安全切到本地源
-      if (nextSrc && (!prev.src || (!prev.playing && !pausedByLookup && !gapTimer && ep.media_path && prev.src !== nextSrc))) {
+      if (!nextSrc && prev.src) {
+        // 本地音频已被删除/清理或失效：立即停止播放并释放源
+        clearGap();
+        pausedByLookup = false;
+        pendingAutoPlay = false;
+        loadedSrc = undefined;
+        const a = audio();
+        a.pause();
+        a.removeAttribute('src');
+        a.load();
+        patch.src = undefined;
+        patch.playing = false;
+        patch.loading = false;
+      } else if (nextSrc && (!prev.src || (!prev.playing && !pausedByLookup && !gapTimer && prev.src !== nextSrc))) {
         const a = audio();
         applySource(a, nextSrc, prev.rate, prev.currentMs, false);
         patch.src = nextSrc;
+        patch.error = undefined;
       }
       set(patch);
       return;
@@ -334,12 +370,17 @@ export const useAudio = create<AudioState>((set, get) => ({
     const active = findLineAt(lines, startMs);
     set({
       docId: doc.id, title: doc.title, author: doc.author, cover: doc.cover_path,
-      mediaPath: ep.media_path, mediaUrl: ep.media_url, src: nextSrc,
-      playing: false, loading: false, error: nextSrc ? undefined : tl('没有可用的音频地址'),
+      mediaPath: ep.media_path, mediaUrl: ep.media_url, src: nextSrc, downloaded, localBroken,
+      playing: false, loading: false,
+      error: localBroken
+        ? tl('本地音频文件无法播放，请重新下载')
+        : !ep.media_path && !ep.media_url
+          ? tl('没有可用的音频地址')
+          : undefined,
       currentMs: startMs, durationMs: ep.duration_ms ?? 0,
       lines, activeSentenceId: active?.id, loopSentenceId: undefined, abLoop: {}, revealedIds: [],
     });
-    syncMediaSession({ title: doc.title, author: doc.author, cover: doc.cover_path });
+    if (downloaded) syncMediaSession({ title: doc.title, author: doc.author, cover: doc.cover_path });
   },
 
   updateSentences(docId, sentences) {
@@ -351,7 +392,7 @@ export const useAudio = create<AudioState>((set, get) => ({
   play() {
     clearGap();
     const st = get();
-    if (!st.src) return;
+    if (!st.downloaded || !st.src) return;
     const a = audio();
     if (loadedSrc !== st.src) {
       set({ loading: true, error: undefined });
@@ -372,12 +413,15 @@ export const useAudio = create<AudioState>((set, get) => ({
   },
 
   toggle() {
-    if (get().playing) get().pause(); else get().play();
+    const st = get();
+    if (!st.downloaded || !st.src) return;
+    if (st.playing) st.pause(); else st.play();
   },
 
   seek(ms) {
     clearGap();
     const st = get();
+    if (!st.downloaded || !st.src) return;
     const clamped = Math.max(0, st.durationMs > 0 ? Math.min(st.durationMs, ms) : ms);
     const a = audio();
     if (a.readyState >= 1) {
@@ -392,11 +436,14 @@ export const useAudio = create<AudioState>((set, get) => ({
   },
 
   skip(deltaMs) {
-    get().seek(get().currentMs + deltaMs);
+    const st = get();
+    if (!st.downloaded || !st.src) return;
+    st.seek(st.currentMs + deltaMs);
   },
 
   playSentence(sentenceId, autoPlay = true) {
     const st = get();
+    if (!st.downloaded || !st.src) return;
     const line = st.lines.find(l => l.id === sentenceId);
     if (!line) return;
     get().seek(line.start_ms);
@@ -406,6 +453,7 @@ export const useAudio = create<AudioState>((set, get) => ({
 
   jumpSentence(delta) {
     const st = get();
+    if (!st.downloaded || !st.src) return;
     if (!st.lines.length) { get().skip(delta * 5000); return; }
     const curIdx = st.lines.findIndex(l => l.id === st.activeSentenceId);
     const nextIdx = Math.max(0, Math.min(st.lines.length - 1, (curIdx < 0 ? 0 : curIdx) + delta));
@@ -415,6 +463,7 @@ export const useAudio = create<AudioState>((set, get) => ({
 
   replaySentence() {
     const st = get();
+    if (!st.downloaded || !st.src) return;
     const line = st.lines.find(l => l.id === st.activeSentenceId);
     if (line) get().playSentence(line.id, true);
     else get().skip(-5000);
@@ -475,9 +524,11 @@ export const useAudio = create<AudioState>((set, get) => ({
   resumeAfterLookup() {
     if (!pausedByLookup) return;
     pausedByLookup = false;
-    const ms = Math.max(0, get().currentMs - 800);
-    get().seek(ms);
-    get().play();
+    const st = get();
+    if (!st.downloaded || !st.src) return;
+    const ms = Math.max(0, st.currentMs - 800);
+    st.seek(ms);
+    st.play();
   },
 
   close() {
@@ -492,6 +543,6 @@ export const useAudio = create<AudioState>((set, get) => ({
     a.removeAttribute('src');
     // 通知媒体元素立即释放底层解码器并中止在途 Range 请求
     a.load();
-    set({ docId: undefined, title: '', author: undefined, cover: undefined, mediaPath: undefined, mediaUrl: undefined, src: undefined, playing: false, loading: false, error: undefined, currentMs: 0, durationMs: 0, lines: [], activeSentenceId: undefined, loopSentenceId: undefined, abLoop: {}, revealedIds: [] });
+    set({ docId: undefined, title: '', author: undefined, cover: undefined, mediaPath: undefined, mediaUrl: undefined, src: undefined, downloaded: false, localBroken: false, playing: false, loading: false, error: undefined, currentMs: 0, durationMs: 0, lines: [], activeSentenceId: undefined, loopSentenceId: undefined, abLoop: {}, revealedIds: [] });
   },
 }));

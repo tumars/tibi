@@ -53,10 +53,12 @@ export interface Platform {
   transcribeAudio?(input: { path?: string; url?: string; mime?: string }, opts: { config: AsrConfig; signal?: AbortSignal; onProgress?: (label: string) => void }): Promise<{ segments: TimedSegment[]; duration_ms?: number; engine: string }>;
   /** 测试云端 ASR 连接是否可用 */
   testAsr?(config: AsrConfig): Promise<{ ok: boolean; latency_ms?: number; error?: string }>;
-  /** 本地电台音频缓存统计、LRU 清理与一键清空 */
+  /** 本地电台音频缓存统计、存在检查、单文件删除、LRU 清理与一键清空（支持保护已收藏路径） */
+  mediaExists?(path: string): Promise<boolean>;
+  removeMedia?(path: string): Promise<boolean>;
   mediaCacheInfo?(maxBytes?: number): Promise<MediaCacheStats>;
-  pruneMediaCache?(maxBytes: number): Promise<{ freed_bytes: number; removed_paths: string[] }>;
-  clearMediaCache?(): Promise<{ freed_bytes: number; removed_paths: string[] }>;
+  pruneMediaCache?(maxBytes: number, opts?: { protectedPaths?: Iterable<string> }): Promise<{ freed_bytes: number; removed_paths: string[] }>;
+  clearMediaCache?(opts?: { protectedPaths?: Iterable<string> }): Promise<{ freed_bytes: number; removed_paths: string[]; kept_files?: number; kept_bytes?: number }>;
   /** 读本地文件（path 已由壳登记）；手机上是沙盒内路径 */
   readFile?(path: string): Promise<Uint8Array>;
   /** 密钥：经壳按需取，只留内存（05 §8） */

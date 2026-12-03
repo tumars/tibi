@@ -55,17 +55,36 @@ mod keychain {
 pub use file_store::{delete, get, set};
 
 #[cfg(not(target_os = "android"))]
+static CHECKED_LEGACY: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+#[cfg(not(target_os = "android"))]
+fn mark_legacy_checked(r: &str) {
+    let mut g = crate::lock_or_recover(&CHECKED_LEGACY);
+    g.get_or_insert_with(std::collections::HashSet::new).insert(r.to_string());
+}
+
+#[cfg(not(target_os = "android"))]
+fn is_legacy_checked(r: &str) -> bool {
+    let g = crate::lock_or_recover(&CHECKED_LEGACY);
+    g.as_ref().is_some_and(|s| s.contains(r))
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn set(r: &str, secret: &str) -> Result<(), String> {
     file_store::set(r, secret)?;
     // 旧条目留着的话，之后删掉 Key 时读取会把它搬回来
-    let _ = keychain::delete(r);
+    if keychain::delete(r).is_ok() {
+        mark_legacy_checked(r);
+    }
     Ok(())
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn delete(r: &str) -> Result<(), String> {
     file_store::delete(r)?;
-    keychain::delete(r)
+    keychain::delete(r)?;
+    mark_legacy_checked(r);
+    Ok(())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -73,7 +92,12 @@ pub fn get(r: &str) -> Result<Option<String>, String> {
     if let Some(v) = file_store::get(r)? {
         return Ok(Some(v));
     }
-    migrate(keychain::get(r)?, |v| file_store::set(r, v), || keychain::delete(r))
+    if is_legacy_checked(r) {
+        return Ok(None);
+    }
+    let res = migrate(keychain::get(r)?, |v| file_store::set(r, v), || keychain::delete(r))?;
+    mark_legacy_checked(r);
+    Ok(res)
 }
 
 /// 钥匙串里的旧 Key 搬进文件：写成功才删原条目；删失败不影响这次读取，下次写入或删除时还会再删
@@ -160,16 +184,13 @@ pub mod keystore {
 
 /// 文件存储（所有平台）
 pub mod file_store {
-    use crate::lock_or_recover;
+    use crate::{fs_util, lock_or_recover};
     use std::collections::BTreeMap;
-    use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     static LOCK: Mutex<()> = Mutex::new(());
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     /// 启动时由壳设置（app_data_dir）
     pub fn init(dir: PathBuf) {
@@ -189,39 +210,8 @@ pub mod file_store {
     }
 
     fn save(p: &Path, m: &BTreeMap<String, String>) -> Result<(), String> {
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
         let body = serde_json::to_string(m).map_err(|e| e.to_string())?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = p.with_file_name(format!("secrets.{}.{seq}.tmp", std::process::id()));
-        let write_res = (|| -> std::io::Result<()> {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp)?;
-            f.write_all(body.as_bytes())?;
-            f.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        if let Err(e) = std::fs::rename(&tmp, p) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        Ok(())
+        fs_util::write_atomic(p, body.as_bytes(), true).map_err(|e| e.to_string())
     }
 
     /// 加密层（Android 上是 Keystore；单测里没有，按明文存）

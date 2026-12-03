@@ -1060,19 +1060,7 @@ h2.st .sp { flex: 1; }
 .epitem .fi-f { display: flex; align-items: center; gap: var(--sp-2); margin-top: var(--sp-2); flex-wrap: wrap; }
 .epitem .fi-meta { display: inline-flex; align-items: center; gap: var(--sp-2); font-size: var(--t-xs); color: var(--ink-3); }
 
-/* 搜播客弹窗 & 电台发现广场（19） */
-.podsearch { display: flex; flex-direction: column; gap: var(--sp-3); }
-.podsearch-bar { display: flex; gap: var(--sp-2); }
-.podsearch-bar .input { flex: 1; }
-.podsearch-chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
-.podresults { display: flex; flex-direction: column; gap: var(--sp-2); max-height: 320px; overflow-y: auto; margin: var(--sp-1) calc(-1 * var(--sp-1)) 0; padding: 0 var(--sp-1); }
-.podres { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2); border-radius: var(--r-m); box-shadow: inset 0 0 0 1px var(--hair-2); }
-.podres-art { position: relative; width: 40px; height: 40px; border-radius: var(--r-s); background: var(--sunken); display: grid; place-items: center; overflow: hidden; flex: none; color: var(--ink-3); }
-.podres-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.podres-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.podres-info b { font-size: var(--t-base); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.podres-info .lbl { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
+/* 电台发现广场（19） */
 .rdisc-banner { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); margin: var(--sp-3) 0 var(--sp-2); border-radius: var(--r-l); background: var(--accent-wash); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent); }
 .rdisc-bi { color: var(--accent); flex: none; }
 .rdisc-bt { flex: 1; font-size: 13px; color: var(--ink); line-height: 1.45; }
@@ -1155,11 +1143,34 @@ h2.st .sp { flex: 1; }
 .ep-speaker { font-size: var(--t-xs); font-weight: 600; letter-spacing: .03em; text-transform: uppercase; color: var(--accent); }
 .ep-ts { font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; padding: 2px var(--sp-2); border-radius: var(--r-pill); background: var(--sunken); transition: color .15s, background .15s; }
 .ep-ts:hover { color: var(--accent); background: var(--accent-wash); }
+.ep-ts.locked { opacity: .55; cursor: not-allowed; }
+.ep-ts.locked:hover { color: var(--ink-3); background: var(--sunken); }
 
 .rd-ep .reader-sentence { position: relative; }
 .sent-play { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; margin-right: var(--sp-1); vertical-align: 1px; color: var(--ink-3); opacity: .28; transition: opacity .15s, background .15s, color .15s; }
 .rd-ep .reader-sentence:hover .sent-play, .rd-ep .reader-sentence.speaking .sent-play { opacity: 1; color: var(--accent); background: var(--accent-wash); }
 .sent-play:hover { background: var(--accent-wash); color: var(--accent); }
+.sent-play.locked { opacity: .22; cursor: not-allowed; }
+.rd-ep .reader-sentence:hover .sent-play.locked { opacity: .45; color: var(--ink-3); background: var(--sunken); }
+
+/* 单集收藏、下载状态与收藏视图 */
+.ep-fav.on { color: var(--warm); }
+.ep-fav.on:hover { color: var(--warm); background: color-mix(in srgb, var(--warm) 14%, transparent); }
+.pill.fav.on { color: var(--warm); border-color: color-mix(in srgb, var(--warm) 40%, transparent); background: color-mix(in srgb, var(--warm) 12%, transparent); }
+.doc-fav { color: var(--warm); flex: none; margin-right: 4px; vertical-align: -1px; }
+.ep-dl-stat { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.ep-dl-btn { font-variant-numeric: tabular-nums; }
+.ep-dl-err { color: var(--hard); border-color: color-mix(in srgb, var(--hard) 36%, transparent); background: color-mix(in srgb, var(--hard) 10%, transparent); }
+.ep-dl-err:hover { color: var(--hard); background: color-mix(in srgb, var(--hard) 16%, transparent); }
+.ep-dl-prog { width: 100%; height: 3px; margin-top: var(--sp-2); border-radius: var(--r-pill); background: var(--line); overflow: hidden; }
+.doc-dl-prog { margin-top: 0; position: absolute; left: 0; right: 0; bottom: 0; border-radius: 0; }
+.doc-dl-inline { display: inline-flex; align-items: center; margin-left: var(--sp-2); vertical-align: middle; }
+.btn.xs { height: 22px; padding: 0 7px; font-size: 11px; gap: 4px; border-radius: var(--r-pill); }
+.epfav-head { display: flex; flex-direction: column; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.epfav-note { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-m); background: var(--surface-2); font-size: 12.5px; color: var(--ink-2); }
+.epfav-ic { color: var(--warm); flex: none; }
+.epfav-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; }
+.epfav-bar .input { height: var(--h-ctl-sm); padding: 0 var(--sp-2); font-size: 12.5px; width: auto; }
 
 .rd-blind .blind-blur { filter: blur(6px); opacity: .55; cursor: pointer; transition: filter .2s, opacity .2s; border-radius: var(--r-s); }
 .rd-blind .blind-blur:hover { filter: blur(2.5px); opacity: .82; }
@@ -1168,6 +1179,12 @@ h2.st .sp { flex: 1; }
 /* 底部电台原生播放器 */
 .epbar { position: relative; z-index: 20; border-top: 1px solid var(--hair); background: var(--surface); padding: var(--sp-3) var(--sp-5); flex: none; }
 .epbar-inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--sp-2); }
+.epbar-dl-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; }
+.epbar-dl-info { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex: 1; flex-wrap: wrap; }
+.epbar-dl-ic { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--accent-wash); color: var(--accent); flex: none; }
+.epbar-dl-ic.bad { background: color-mix(in srgb, var(--hard) 14%, transparent); color: var(--hard); }
+.epbar-dl-text { font-size: 13px; color: var(--ink-2); }
+.epbar-dl-text.bad { color: var(--hard); }
 .epbar-err { font-size: 12px; color: var(--hard); padding: 2px var(--sp-1); }
 .epbar-seek { display: flex; align-items: center; gap: var(--sp-3); }
 .epbar-t { font-size: var(--t-xs); color: var(--ink-3); font-variant-numeric: tabular-nums; min-width: 38px; text-align: center; }

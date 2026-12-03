@@ -73,7 +73,7 @@ describe('migrations', () => {
   it('内存库建表并记录版本', async () => {
     const db = await openAppDb(':memory:');
     const v = await db.get<{ user_version: number }>('PRAGMA user_version');
-    expect(v?.user_version).toBe(11);
+    expect(v?.user_version).toBe(12);
     const tables = (await db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts%'")).map(r => r.name).sort();
     for (const t of ['documents', 'sections', 'sentences', 'terms', 'cards', 'review_logs', 'conversations', 'messages', 'skill_audit', 'memories', 'learning_events', 'feeds', 'feed_items']) {
       expect(tables).toContain(t);
@@ -81,7 +81,7 @@ describe('migrations', () => {
     for (const t of ['jobs', 'job_steps', 'usage_records']) expect(tables).not.toContain(t);
     // 再跑一次是幂等的
     const r = await migrate(db, []);
-    expect(r).toEqual({ from: 11, to: 11 });
+    expect(r).toEqual({ from: 12, to: 12 });
     await db.close();
   });
 
@@ -169,7 +169,7 @@ describe('migrations', () => {
     await db.run("INSERT INTO feed_items(id, feed_id, guid, url, title, state, document_id, created_at, updated_at) VALUES ('i-keep', 'builtin-pod-voa', 'g2', 'https://voa.ex/1', 'VOA Saved', 'saved', 'doc1', ?, ?)", [t, t]);
     await db.run("UPDATE feeds SET title = 'My VOA', updated_at = ? WHERE id = 'builtin-pod-voa'", [t]);
     await db.run("INSERT INTO feed_items(id, feed_id, guid, url, title, state, created_at, updated_at) VALUES ('i-voa-keep', 'builtin-pod-voa', 'g3', 'https://voa.ex/2', 'VOA Unread', 'new', ?, ?)", [t, t]);
-    await migrate(db, MIGRATIONS);
+    await migrate(db, MIGRATIONS.filter(m => m.version <= 11));
     const active = await db.all<{ id: string; kind: string }>('SELECT id, kind FROM feeds WHERE builtin = 1 AND deleted_at IS NULL ORDER BY kind, id');
     expect(active).toEqual([
       { id: 'builtin-conversation', kind: 'article' },
@@ -182,6 +182,29 @@ describe('migrations', () => {
     expect(pruned.map(r => r.id)).toEqual(['builtin-hn', 'builtin-pod-corecursive', 'builtin-pod-darknet']);
     const items = await db.all<{ id: string }>('SELECT id FROM feed_items ORDER BY id');
     expect(items.map(r => r.id)).toEqual(['i-keep', 'i-voa-keep']);
+    await db.close();
+  });
+  it('0012：初次安装不再自带默认电台；已有导入记录或改名/分组的电台保留', async () => {
+    // 1. 全新数据库：电台默认为空，仅保留文章订阅默认源
+    const fresh = new Database(await BetterSqliteDriver.open(':memory:'));
+    await migrate(fresh, MIGRATIONS);
+    const freshPods = await fresh.all<{ id: string }>("SELECT id FROM feeds WHERE kind = 'podcast' AND deleted_at IS NULL");
+    expect(freshPods).toEqual([]);
+    const freshArticles = await fresh.all<{ id: string }>("SELECT id FROM feeds WHERE kind = 'article' AND deleted_at IS NULL ORDER BY id");
+    expect(freshArticles.map(a => a.id)).toEqual(['builtin-conversation', 'builtin-nil']);
+    await fresh.close();
+
+    // 2. 老库升级：已导入过单集的 builtin-pod-6min 保留，未动过的 builtin-pod-tews 裁剪
+    const db = new Database(await BetterSqliteDriver.open(':memory:'));
+    await migrate(db, MIGRATIONS.filter(m => m.version <= 11));
+    const t = Date.now();
+    await db.run("INSERT INTO feed_items(id, feed_id, guid, url, title, state, document_id, created_at, updated_at) VALUES ('i-6min', 'builtin-pod-6min', 'g1', 'https://bbc.ex/1', '6min Ep', 'seen', 'doc-6min', ?, ?)", [t, t]);
+    await db.run("INSERT INTO feed_items(id, feed_id, guid, url, title, state, created_at, updated_at) VALUES ('i-tews', 'builtin-pod-tews', 'g2', 'https://bbc.ex/2', 'TEWS Ep', 'new', ?, ?)", [t, t]);
+    await migrate(db, MIGRATIONS);
+    const pods = await db.all<{ id: string }>("SELECT id FROM feeds WHERE kind = 'podcast' AND deleted_at IS NULL ORDER BY id");
+    expect(pods.map(p => p.id)).toEqual(['builtin-pod-6min']);
+    const items = await db.all<{ id: string }>('SELECT id FROM feed_items ORDER BY id');
+    expect(items.map(i => i.id)).toEqual(['i-6min']);
     await db.close();
   });
   it('0009：用户已经订了同一个地址的，不再种内置源', async () => {

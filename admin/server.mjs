@@ -32,7 +32,12 @@ async function body(req) {
 async function atomicWrite(file, text) {
   const temporary = file + '.' + randomUUID() + '.tmp';
   try { await writeFile(temporary, text, { mode: 0o600 }); await rename(temporary, file); }
-  finally { await rm(temporary, { force: true }); }
+  catch (e) { await rm(temporary, { force: true }).catch(() => undefined); throw e; }
+}
+async function pruneJsonDir(dir, keep) {
+  const names = (await readdir(dir)).filter(n => n.endsWith('.json')).sort();
+  if (names.length <= keep) return;
+  for (const old of names.slice(0, names.length - keep)) await rm(join(dir, old), { force: true }).catch(() => undefined);
 }
 
 export async function createAdmin({ cloud, root = ROOT, dataDir = join(root, '.tibi/admin'), execute = run,
@@ -41,6 +46,7 @@ export async function createAdmin({ cloud, root = ROOT, dataDir = join(root, '.t
   const snapshots = join(dataDir, 'notices');
   await mkdir(history, { recursive: true, mode: 0o700 });
   await mkdir(snapshots, { recursive: true, mode: 0o700 });
+  await Promise.all([pruneJsonDir(history, 50), pruneJsonDir(snapshots, 50)]).catch(() => undefined);
   const jobs = new Map(); let active = null, writing = false;
   let preview = null;
   const redact = text => cloud.redact ? cloud.redact(text) : String(text);
@@ -68,31 +74,49 @@ export async function createAdmin({ cloud, root = ROOT, dataDir = join(root, '.t
       }
     }
     let saving = Promise.resolve();
-    const save = (snapshot = job) => {
+    let saveTimer = null;
+    let partial = '';
+    const flushSave = (snapshot = job) => {
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
       const payload = JSON.stringify(snapshot);
       saving = saving
         .then(() => atomicWrite(join(history, job.id + '.json'), payload))
         .catch(e => console.error('任务日志保存失败：' + redact(e.message)));
       return saving;
     };
-    const emit = text => {
-      job.lines.push(...redact(text).trimEnd().split(/\r?\n/));
-      job.lines = job.lines.slice(-500); save();
+    const scheduleSave = () => {
+      if (!saveTimer) saveTimer = setTimeout(() => { saveTimer = null; flushSave(); }, 150);
     };
-    save();
+    const emit = text => {
+      const cleaned = redact(text).replace(/\r\n/g, '\n');
+      if (cleaned.includes('\n')) {
+        const parts = (partial + cleaned).split('\n');
+        partial = parts.pop() ?? '';
+        for (const line of parts) if (line.length) job.lines.push(line);
+      } else {
+        // 单行直接消息（无换行）立即落行；流式分片带换行由上面按行拼接
+        if (partial) { job.lines.push(partial); partial = ''; }
+        if (cleaned.trimEnd()) job.lines.push(cleaned.trimEnd());
+      }
+      job.lines = job.lines.slice(-500); scheduleSave();
+    };
+    flushSave();
     // 下一轮事件循环开始，接口先返回任务 ID，大文件上传不会阻塞其他只读接口。
     setImmediate(async () => {
       let finalStatus = 'failed';
       try {
         await work(emit);
         finalStatus = 'succeeded';
+        if (partial.trimEnd()) { job.lines.push(partial.trimEnd()); partial = ''; }
         job.lines.push('操作完成，公开内容已核对。');
       } catch (e) {
+        if (partial.trimEnd()) { job.lines.push(partial.trimEnd()); partial = ''; }
         job.lines.push(...redact(e.message || String(e)).trimEnd().split(/\r?\n/));
       } finally {
         job.lines = job.lines.slice(-500);
         const finished = new Date().toISOString();
-        await save({ ...job, status: finalStatus, finished });
+        await flushSave({ ...job, status: finalStatus, finished });
+        void pruneJsonDir(history, 50).catch(() => undefined);
         job.finished = finished;
         job.status = finalStatus;
         active = null;

@@ -16,6 +16,7 @@ import { Stats } from './pages/Stats';
 import { Words } from './pages/Words';
 import { isTauri, rpc } from './rpc';
 import { bindCoreEvents, useCore } from './store/core';
+import { bindMediaDownloadEvents } from './store/mediaDownloads';
 import { toast } from './store/ui';
 import { trackUsage } from './lib/analytics';
 import { lang, tl } from './lib/i18n';
@@ -36,11 +37,7 @@ export function App() {
   const navRef = useRef(nav); navRef.current = nav;
   useEffect(() => installMacNative(
     to => navRef.current(to),
-    () => {
-      const u = useUpdate.getState();
-      if (u.phase === 'available' || u.phase === 'downloading' || u.phase === 'ready' || u.phase === 'backup_failed') u.openModal();
-      else void u.check({ manual: true, openModal: true });
-    },
+    () => useUpdate.getState().openOrCheck(),
   ), []);
   // 托盘菜单待复习数、文案语言与设置同步
   const due = useCore(s => s.due);
@@ -48,10 +45,15 @@ export function App() {
     if (!isTauri()) return;
     void import('@tauri-apps/api/core').then(({ invoke }) => invoke('tray_update_summary', { due, lang })).catch(() => undefined);
   }, [due]);
+  // 统一订阅托盘导航、提醒、朗读、本地转写与托盘模式设置（合并 3 个 settings 监听器为 1 个）
   useEffect(() => {
-    if (!isTauri()) return;
-    const syncTraySettings = () => {
-      void rpc.call('settings.get', { keys: ['tray.keep_running', 'tray.hotkey'] }).then(async s => {
+    let reminderTime: ReminderTime = 'off';
+    const syncSettings = () => {
+      void syncTtsFromSettings();
+      void import('./lib/localAsr').then(m => m.hydrateLocalAsrConfig(true)).catch(() => undefined);
+      void rpc.call('settings.get', { keys: ['reminder.time', 'tray.keep_running', 'tray.hotkey'] }).then(async s => {
+        reminderTime = (s['reminder.time'] as ReminderTime) ?? 'off';
+        if (!isTauri()) return;
         const { invoke } = await import('@tauri-apps/api/core');
         const keep = typeof s['tray.keep_running'] === 'boolean' ? s['tray.keep_running'] : isMacDesktop;
         await invoke('window_set_tray_mode', { keepRunning: keep }).catch(() => undefined);
@@ -61,36 +63,26 @@ export function App() {
         }
       }, () => undefined);
     };
-    syncTraySettings();
-    const offSettings = rpc.on('data.changed', d => { if (d.table === 'settings') syncTraySettings(); });
-    const offNav = listenSafe<{ route?: string | null; ask?: string | null }>('tray_navigate', async payload => {
-      const { route, ask } = payload ?? {};
-      if (ask) {
-        try {
-          const c = await rpc.call('chat.open', {});
-          navRef.current(`/chat/${c.id}?q=${encodeURIComponent(ask)}`);
-        } catch (err) {
-          toast(err instanceof Error ? err.message : String(err), { kind: 'err' });
-        }
-        return;
-      }
-      if (route === '__update__') {
-        const u = useUpdate.getState();
-        if (u.phase === 'available' || u.phase === 'downloading' || u.phase === 'ready' || u.phase === 'backup_failed') u.openModal();
-        else void u.check({ manual: true, openModal: true });
-        return;
-      }
-      if (route) navRef.current(route);
-    });
-    return () => { offSettings(); offNav(); };
-  }, []);
-  // 每日提醒（J8）：应用开着（含托盘里）时到点提醒
-  useEffect(() => {
-    let time: ReminderTime = 'off';
-    const load = () => rpc.call('settings.get', { keys: ['reminder.time'] }).then(r => { time = (r['reminder.time'] as ReminderTime) ?? 'off'; }, () => undefined);
-    void load(); const off = rpc.on('data.changed', d => { if (d.table === 'settings') void load(); });
-    const stop = startDesktopReminder(() => ({ time, due: useCore.getState().due }));
-    return () => { off(); stop(); };
+    syncSettings();
+    const offSettings = rpc.on('data.changed', d => { if (d.table === 'settings') syncSettings(); });
+    const stopReminder = startDesktopReminder(() => ({ time: reminderTime, due: useCore.getState().due }));
+    const offNav = isTauri()
+      ? listenSafe<{ route?: string | null; ask?: string | null }>('tray_navigate', async payload => {
+          const { route, ask } = payload ?? {};
+          if (ask) {
+            try {
+              const c = await rpc.call('chat.open', {});
+              navRef.current(`/chat/${c.id}?q=${encodeURIComponent(ask)}`);
+            } catch (err) {
+              toast(err instanceof Error ? err.message : String(err), { kind: 'err' });
+            }
+            return;
+          }
+          if (route === '__update__') { useUpdate.getState().openOrCheck(); return; }
+          if (route) navRef.current(route);
+        })
+      : () => undefined;
+    return () => { offSettings(); stopReminder(); offNav(); };
   }, []);
   // 软件更新（T31）：默认后台静默下载，下完在侧栏/菜单栏/托盘提示重启以更新；不强制重启。公告跟着同一个开关并自动去重
   useEffect(() => startUpdatePolling(), []);
@@ -112,12 +104,7 @@ export function App() {
   }, []);
   useEffect(() => {
     bindCoreEvents();
-    // 朗读设置（tts.*）与本地离线转写设置（radio.local_asr.*）
-    const loadLocalAsr = () => void import('./lib/localAsr').then(m => m.hydrateLocalAsrConfig(true)).catch(() => undefined);
-    void syncTtsFromSettings();
-    loadLocalAsr();
-    // Tibi 或别的设备改了语速 / 设置，马上生效
-    const offTts = rpc.on('data.changed', d => { if (d.table === 'settings') { void syncTtsFromSettings(); loadLocalAsr(); } });
+    bindMediaDownloadEvents();
     // 第一次打开（没走过引导、书架是空的）进首次启动引导，其中有连接模型一步；已有文章的老库直接记为走过（00 §3.9）
     void useCore.getState().refresh().then(async () => {
       const st = useCore.getState(); if (!st.connected) return;
@@ -136,7 +123,7 @@ export function App() {
       // 导入失败：错误在发起的地方显示（首页进度条）；这里只提示成功
       if (!r.ok) { if (r.origin !== 'mcp' && !location.hash.startsWith('#/welcome')) toast(r.error || tl('导入失败'), { kind: 'err' }); return; }
       // 已经打开了这篇（如点示例后自动跳进阅读器）就不再提示"开始阅读"
-      if (r.document_id) setTimeout(() => { if (!location.hash.includes(`/read/${r.document_id}`) && !location.hash.startsWith('#/welcome')) toast(r.summary || tl('导入完成'), { action: { label: tl('开始阅读'), run: () => navRef.current(`/read/${r.document_id}`) } }); }, 80);
+      if (r.document_id) setTimeout(() => { if (!location.hash.includes(`/read/${r.document_id}`) && !location.hash.startsWith('#/welcome')) toast(r.summary || tl('导入完成'), { action: { label: r.action?.label ? tl(r.action.label) : tl('开始阅读'), run: () => navRef.current(`/read/${r.document_id}`) } }); }, 80);
     });
     // 深链（Rust 发 deep_link 事件；冷启动时可能早于 WebView 监听，补拉一次待消费队列）：tibi://import?url=… 确认后导入；其余 tibi:// 按白名单跳转
     const handleDeep = (payload: { action: string; url: string }) => {
@@ -153,7 +140,7 @@ export function App() {
       if (isTauri()) void import('@tauri-apps/api/core').then(c => c.invoke('reset_deep_link_ready')).catch(() => undefined);
     };
     window.addEventListener('beforeunload', onUnload);
-    return () => { offTts(); offDone(); offDeep(); window.removeEventListener('beforeunload', onUnload); };
+    return () => { offDone(); offDeep(); window.removeEventListener('beforeunload', onUnload); };
   }, []);
 
   return (

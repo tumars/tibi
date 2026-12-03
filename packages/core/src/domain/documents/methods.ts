@@ -3,10 +3,10 @@ import { now } from '../../db/driver.js';
 import { method, S, type Ctx, type MethodMap } from '../../rpc/define.js';
 import { TibiError, type DocumentSummary, type Genre, type Kind } from '../../types.js';
 import { recordUndo, registerUndo } from '../shared/undo.js';
-import { ensureAnnotated, ensureEpisodeMedia, runReanalyze, transcribeEpisode, type ImportInput } from './pipeline.js';
+import { ensureAnnotated, ensureEpisodeMedia, removeEpisodeMedia, runReanalyze, transcribeEpisode, type ImportInput } from './pipeline.js';
 import { analyzeDocument, translateSection } from './analyze.js';
 import { background, isRunning, startImport, type ImportOutcome } from './imports.js';
-import { DOC_COLS, docMinutes, getDocument, listSections, setDocumentTags, toDocument, toSummary, type DocumentRow } from './repo.js';
+import { DOC_COLS, docMinutes, documentTags, documentTagsMap, excerptsMap, getDocument, listSections, sectionsMetaMap, setDocumentTags, toDocument, toSummary, type DocumentRow } from './repo.js';
 import { finishSection, sectionContent, setProgress, softDeleteDocument } from './sections.js';
 import { getSample, listSamples } from './samples.js';
 
@@ -66,13 +66,14 @@ async function requireDoc(ctx: Ctx, id: string): Promise<DocumentRow> {
   return d;
 }
 
-export interface ListOpts { kind?: Kind; genre?: Genre; tags?: string[]; q?: string; sort?: 'fit' | 'opened' | 'added' | 'progress' | 'minutes'; archived?: boolean; status?: 'unread' | 'reading' | 'done'; cursor?: string; limit?: number; /** all：连从订阅里直接读的（不在书架里）也算 */ shelf?: 'shelved' | 'all' }
+export interface ListOpts { kind?: Kind; genre?: Genre; tags?: string[]; q?: string; sort?: 'fit' | 'opened' | 'added' | 'progress' | 'minutes'; archived?: boolean; favorite?: boolean; status?: 'unread' | 'reading' | 'done'; cursor?: string; limit?: number; /** all：连从订阅/电台里直接读的（不在书架里）也算 */ shelf?: 'shelved' | 'all' }
 
 export async function listDocuments(ctx: Ctx, opts: ListOpts): Promise<{ items: DocumentSummary[]; total: number; cursor?: string }> {
   const conds = ['d.deleted_at IS NULL', 'd.is_archived = ?']; const params: (string | number)[] = [opts.archived ? 1 : 0];
   if (opts.shelf !== 'all') conds.push('d.shelved = 1');
   if (opts.kind) { conds.push('d.kind = ?'); params.push(opts.kind); }
   if (opts.genre) { conds.push('d.genre = ?'); params.push(opts.genre); }
+  if (opts.favorite !== undefined) { conds.push('d.is_favorite = ?'); params.push(opts.favorite ? 1 : 0); }
   if (opts.status === 'unread') conds.push('d.progress = 0 AND d.last_read_at IS NULL');
   if (opts.status === 'reading') conds.push('d.last_read_at IS NOT NULL AND d.finished_at IS NULL');
   if (opts.status === 'done') conds.push('d.finished_at IS NOT NULL');
@@ -92,18 +93,51 @@ export async function listDocuments(ctx: Ctx, opts: ListOpts): Promise<{ items: 
   });
   const limit = opts.limit ?? 50; const offset = opts.cursor ? Number(opts.cursor) || 0 : 0;
   const page = rows.slice(offset, offset + limit);
-  return { items: await Promise.all(page.map(d => toSummary(ctx.db, d))), total: rows.length, cursor: offset + page.length < rows.length ? String(offset + page.length) : undefined };
+  if (ctx.platform.mediaExists) {
+    const staleIds: string[] = [];
+    await Promise.all(page.map(async (d, idx) => {
+      if (d.kind === 'episode' && d.media_path && !(await ctx.platform.mediaExists!(d.media_path))) {
+        staleIds.push(d.id);
+        page[idx] = { ...d, media_path: null };
+      }
+    }));
+    if (staleIds.length) {
+      const t = now();
+      for (const sid of staleIds) await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE id = ?', [t, sid]);
+    }
+  }
+  const ids = page.map(d => d.id);
+  const bookIds = page.filter(d => d.kind === 'book').map(d => d.id);
+  const [tagsByDoc, excerptsByDoc, secsByBook] = await Promise.all([
+    documentTagsMap(ctx.db, ids),
+    excerptsMap(ctx.db, ids),
+    sectionsMetaMap(ctx.db, bookIds),
+  ]);
+  const items = await Promise.all(page.map(d => toSummary(ctx.db, d, {
+    tags: tagsByDoc.get(d.id) ?? [],
+    excerpt: excerptsByDoc.get(d.id) ?? '',
+    ...(d.kind === 'book' ? { sections: secsByBook.get(d.id) ?? [] } : {}),
+  })));
+  return { items, total: rows.length, cursor: offset + page.length < rows.length ? String(offset + page.length) : undefined };
 }
 
 export const documentsMethods: MethodMap = {
-  'documents.import': method(Type.Object({ source: sourceSchema, hints: hintsSchema, origin: Type.Optional(Type.Union([Type.Literal('user'), Type.Literal('deeplink')])), shelve: Type.Optional(Type.Boolean()) }), async (p, ctx) => ({ import_id: (await submitImport(ctx, p as ImportInput)).import_id }), '在后台导入，立即返回 import_id；进度走 import.progress，结束走 import.done。shelve: false 是从订阅里直接读，不进书架'),
+  'documents.import': method(Type.Object({ source: sourceSchema, hints: hintsSchema, origin: Type.Optional(Type.Union([Type.Literal('user'), Type.Literal('deeplink')])), shelve: Type.Optional(Type.Boolean()), favorite: Type.Optional(Type.Boolean()), download: Type.Optional(Type.Boolean()), mark_seen: Type.Optional(Type.Boolean()) }), async (p, ctx) => ({ import_id: (await submitImport(ctx, p as ImportInput)).import_id }), '在后台导入，立即返回 import_id；进度走 import.progress，结束走 import.done。shelve: false 是从订阅里直接读，不进书架；download: true 同时下载单集音频；favorite: true 直接标为收藏'),
   'documents.samples': method(Type.Object({}), async (_p, ctx) => listSamples(ctx.db), '内置示例（随应用打包，带预生成的总结与语境释义）；导入过的带 document_id'),
   'documents.checkUrl': method(Type.Object({ url: Type.String() }), async p => checkUrlShape(p.url), '按 §1 校验网址，不抓内容'),
-  'documents.list': method(Type.Object({ kind: Type.Optional(S.kind), genre: Type.Optional(S.genre), tags: Type.Optional(Type.Array(Type.String())), q: Type.Optional(Type.String()), sort: Type.Optional(Type.Union(['fit', 'opened', 'added', 'progress', 'minutes'].map(s => Type.Literal(s)))), archived: Type.Optional(Type.Boolean()), status: Type.Optional(Type.Union(['unread', 'reading', 'done'].map(s => Type.Literal(s)))), ...S.page }), async (p, ctx) => listDocuments(ctx, p as ListOpts), '书架'),
-  'documents.get': method(Type.Object({ id: S.id }), async (p, ctx) => toDocument(ctx.db, await requireDoc(ctx, p.id)), '含章节列表与文档级 AI 结果'),
+  'documents.list': method(Type.Object({ kind: Type.Optional(S.kind), genre: Type.Optional(S.genre), tags: Type.Optional(Type.Array(Type.String())), q: Type.Optional(Type.String()), sort: Type.Optional(Type.Union(['fit', 'opened', 'added', 'progress', 'minutes'].map(s => Type.Literal(s)))), archived: Type.Optional(Type.Boolean()), favorite: Type.Optional(Type.Boolean()), shelf: Type.Optional(Type.Union([Type.Literal('shelved'), Type.Literal('all')])), status: Type.Optional(Type.Union(['unread', 'reading', 'done'].map(s => Type.Literal(s)))), ...S.page }), async (p, ctx) => listDocuments(ctx, p as ListOpts), '书架与收藏列表'),
+  'documents.get': method(Type.Object({ id: S.id }), async (p, ctx) => {
+    let d = await requireDoc(ctx, p.id);
+    if (d.kind === 'episode' && d.media_path && ctx.platform.mediaExists && !(await ctx.platform.mediaExists(d.media_path))) {
+      await ctx.db.run('UPDATE documents SET media_path = NULL, updated_at = ? WHERE id = ?', [now(), d.id]);
+      d = { ...d, media_path: null };
+      ctx.events.emit('data.changed', { table: 'feed_items' });
+    }
+    return toDocument(ctx.db, d);
+  }, '含章节列表与文档级 AI 结果'),
   'documents.update': method(Type.Object({ id: S.id, patch: Type.Object({ title: Type.Optional(Type.String({ minLength: 1 })), genre: Type.Optional(S.genre), tags: Type.Optional(Type.Array(Type.String())), is_favorite: Type.Optional(Type.Boolean()), is_archived: Type.Optional(Type.Boolean()), shelved: Type.Optional(Type.Boolean()) }) }), async (p, ctx) => {
     const d = await requireDoc(ctx, p.id); const t = now();
-    const prevTags = p.patch.tags ? (await toSummary(ctx.db, d)).tags : undefined;
+    const prevTags = p.patch.tags ? await documentTags(ctx.db, p.id) : undefined;
     await ctx.db.transaction(async tx => {
       if (p.patch.title !== undefined) await tx.run('UPDATE documents SET title = ?, updated_at = ? WHERE id = ?', [p.patch.title, t, p.id]);
       if (p.patch.genre !== undefined && p.patch.genre !== d.genre) {
@@ -119,6 +153,9 @@ export const documentsMethods: MethodMap = {
     });
     const undo = await recordUndo(ctx.db, ctx, { tool: 'documents.update', args: p, undo_payload: { id: p.id, prev: { title: d.title, genre: d.genre, is_favorite: d.is_favorite, is_archived: d.is_archived, shelved: d.shelved, tags: prevTags } } });
     ctx.events.emit('data.changed', { table: 'documents', ids: [p.id] });
+    if (d.kind === 'episode' && (p.patch.is_favorite !== undefined || p.patch.shelved !== undefined)) {
+      ctx.events.emit('data.changed', { table: 'feed_items' });
+    }
     return { ...await toDocument(ctx.db, (await getDocument(ctx.db, p.id))!), undo };
   }, '改 genre 会让相关 ai_results 失效；shelved：放进 / 移出书架'),
   'documents.delete': method(Type.Object({ id: S.id }), async (p, ctx) => softDeleteDocument(ctx, p.id), '软删，可撤销'),
@@ -164,10 +201,14 @@ export const documentsMethods: MethodMap = {
     );
     return { ok: true as const };
   }, '静默保存电台单集播放进度（不写撤销记录，供跨设备续播）'),
-  'documents.ensureMedia': method(Type.Object({ id: S.id }), async (p, ctx) => {
+  'documents.ensureMedia': method(Type.Object({ id: S.id, force: Type.Optional(Type.Boolean()) }), async (p, ctx) => {
     await requireDoc(ctx, p.id);
-    return ensureEpisodeMedia(ctx, p.id);
-  }, '确保电台单集音频已缓存在本机，供本地离线转写或离线播放使用'),
+    return ensureEpisodeMedia(ctx, p.id, { force: p.force });
+  }, '确保电台单集音频已下载到本机，供离线播放或本地离线转写使用'),
+  'documents.removeMedia': method(Type.Object({ id: S.id }), async (p, ctx) => {
+    await requireDoc(ctx, p.id);
+    return removeEpisodeMedia(ctx, p.id);
+  }, '删除单个电台单集的本机音频缓存（保留逐字稿、收藏与学习记录）'),
   'documents.transcribe': method(Type.Object({
     id: S.id,
     transcript_path: Type.Optional(Type.String({ minLength: 1 })),
@@ -203,4 +244,5 @@ registerUndo<{ id: string; prev: { title: string; genre: string; is_favorite: nu
   await ctx.db.run('UPDATE documents SET title = ?, genre = ?, is_favorite = ?, is_archived = ?, shelved = ?, updated_at = ? WHERE id = ?', [p.prev.title, p.prev.genre, p.prev.is_favorite, p.prev.is_archived, p.prev.shelved ?? 1, t, p.id]);
   if (p.prev.tags) await setDocumentTags(ctx.db, p.id, p.prev.tags, { replace: true });
   ctx.events.emit('data.changed', { table: 'documents', ids: [p.id] });
+  ctx.events.emit('data.changed', { table: 'feed_items' });
 });

@@ -46,11 +46,11 @@ export async function registerFiles(files: File[]): Promise<string[]> {
   return Promise.all(files.map(registerMemFile));
 }
 
-function chooseFiles(kinds: string[], multiple: boolean): Promise<File[]> {
+export function chooseFiles(kinds: string[], multiple: boolean, acceptOverride?: string): Promise<File[]> {
   return new Promise(resolve => {
     const input = document.createElement('input');
     input.type = 'file'; input.multiple = multiple;
-    input.accept = kinds.flatMap(k => (k === 'image' ? ['image/*'] : k === 'txt' ? ['.txt', '.md', '.markdown'] : [`.${k}`])).join(',');
+    input.accept = acceptOverride ?? kinds.flatMap(k => (k === 'image' ? ['image/*'] : k === 'txt' ? ['.txt', '.md', '.markdown'] : [`.${k}`])).join(',');
     input.onchange = () => resolve([...(input.files ?? [])]);
     input.addEventListener('cancel', () => resolve([]));
     input.click();

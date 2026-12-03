@@ -52,8 +52,7 @@ function ReviewSessionView({ ahead }: { ahead: boolean }) {
       if (e.key.toLowerCase() === 'p') togglePlay();
     };
     addEventListener('keydown', onKey); return () => removeEventListener('keydown', onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item, phase, typed, done, next, answer, togglePlay]);
+  }, [item, phase, typed, done, next, answer, override, undo, setPhase, togglePlay]);
 
   useEffect(() => { if (item?.card_type === 'cloze' && phase.kind === 'ask') inputRef.current?.focus(); }, [item, phase]);
 
@@ -125,7 +124,7 @@ function ReviewSessionView({ ahead }: { ahead: boolean }) {
             <>
               <div className="q">{item.card_type === 'choice' ? tl('它在这句话里是什么意思？') : item.card_type === 'cloze' ? tl('填上这个词{v0}', { v0: item.hint ? tl('：{hint}', { hint: item.hint }) : '' }) : tl('看着这个词，想一想它的意思')}</div>
               <div className="sent">{sentHtml()}</div>
-              {(phase.kind !== 'ask' || item.card_type !== 'recognize') && phase.kind !== 'ask' && (
+              {phase.kind !== 'ask' && (
                 <div className="ans">
                   {r && <div className={`verdict ${r.correct ? 'ok' : 'bad'}`}>{item.card_type === 'recognize' ? '' : r.correct ? (r.near_miss ? tl('差一点') : tl('答对了')) : item.card_type === 'cloze' ? tl('没填对') : tl('选错了')}</div>}
                   <b>{item.term.display}</b>{item.term.ipa && <span className="ipa">/{item.term.ipa}/</span>}

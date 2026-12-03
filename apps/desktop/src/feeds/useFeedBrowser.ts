@@ -2,10 +2,18 @@ import type { FeedItemView, FeedKind, FeedView } from '@tibi/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { tl } from '../lib/i18n';
+import { createImportTracker } from '../lib/importTracker';
 import { errorInfo, rpc, type EventTable, type Params } from '../rpc';
 import { toast } from '../store/ui';
 
-export type FeedFilter = 'unread' | 'all' | 'saved' | 'transcript';
+export type FeedFilter = 'unread' | 'all' | 'saved' | 'transcript' | 'favorite';
+
+export interface ImportItemOptions {
+  shelve?: boolean;
+  favorite?: boolean;
+  download?: boolean;
+  markSeen?: boolean;
+}
 
 export interface UseFeedBrowserOptions<F extends FeedFilter> {
   kind: FeedKind;
@@ -35,6 +43,7 @@ export function useFeedBrowser<F extends FeedFilter>({
   const feedId = params.get('feed') ?? undefined;
   const folder = params.get('folder') ?? undefined;
   const [feeds, setFeeds] = useState<FeedView[]>([]);
+  const [feedsLoaded, setFeedsLoaded] = useState(false);
   const [items, setItems] = useState<FeedItemView[]>();
   const [count, setCount] = useState(0);
   const [loadError, setLoadError] = useState<string>();
@@ -51,17 +60,17 @@ export function useFeedBrowser<F extends FeedFilter>({
   const itemsSeq = useRef(0);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState<Record<string, string>>({});
-  const pending = useRef(new Map<string, { item: string; open: boolean }>());
-  const earlyDone = useRef(new Map<string, EventTable['import.done']>());
-  const starting = useRef(0);
+  const trackerRef = useRef<ReturnType<typeof createImportTracker<{ item: string; open: boolean; shelve: boolean; favorite?: boolean; download?: boolean; markSeen: boolean }>> | undefined>(undefined);
   const itemsLenRef = useRef(-1);
   itemsLenRef.current = items ? items.length : -1;
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
 
   const loadFeeds = useCallback(() => {
     const seq = ++feedsSeq.current;
     return rpc.call('feeds.list', { kind }).then(
-      list => { if (seq === feedsSeq.current) setFeeds(list); },
-      () => { if (seq === feedsSeq.current) setFeeds([]); },
+      list => { if (seq === feedsSeq.current) { setFeeds(list); setFeedsLoaded(true); } },
+      () => { if (seq === feedsSeq.current) { setFeeds([]); setFeedsLoaded(true); } },
     );
   }, [kind]);
   const loadItems = useCallback(async () => {
@@ -133,34 +142,30 @@ export function useFeedBrowser<F extends FeedFilter>({
   useEffect(() => rpc.on('data.changed', d => {
     if (d.table !== 'feeds' && d.table !== 'feed_items') return;
     void loadFeeds();
-    if (itemsLenRef.current === 0) void loadItems();
+    if (itemsLenRef.current === 0 || filterRef.current === 'favorite' || filterRef.current === 'saved') void loadItems();
   }), [loadFeeds, loadItems]);
 
-  const finishImport = useCallback((p: { item: string; open: boolean }, d: EventTable['import.done']) => {
+  const finishImport = useCallback((p: { item: string; open: boolean; shelve: boolean; favorite?: boolean; download?: boolean; markSeen: boolean }, d: EventTable['import.done']) => {
     setBusy(b => { const n = { ...b }; delete n[p.item]; return n; });
     if (!d.ok) return;
-    setItems(cur => cur?.map(i => (i.id === p.item ? { ...i, state: p.open ? 'seen' : 'saved', document_id: d.document_id, in_library: !p.open || i.in_library } : i)));
+    setItems(cur => cur?.map(i => (i.id === p.item ? {
+      ...i,
+      state: p.shelve ? 'saved' : p.markSeen ? (i.state === 'new' ? 'seen' : i.state) : i.state,
+      document_id: d.document_id ?? i.document_id,
+      in_library: p.shelve || i.in_library,
+      ...(p.favorite ? { is_favorite: true } : {}),
+      ...(p.download ? { media_downloaded: true } : {}),
+    } : i)));
     if (p.open && d.document_id) navRef.current(`/read/${d.document_id}`);
   }, []);
 
   useEffect(() => {
-    const off1 = rpc.on('import.progress', d => {
-      const p = pending.current.get(d.import_id);
-      if (p) setBusy(b => ({ ...b, [p.item]: d.label }));
+    const tracker = createImportTracker<{ item: string; open: boolean; shelve: boolean; favorite?: boolean; download?: boolean; markSeen: boolean }>({
+      onProgress: (p, d) => setBusy(b => ({ ...b, [p.item]: d.label })),
+      onDone: finishImport,
     });
-    const off2 = rpc.on('import.done', d => {
-      const p = pending.current.get(d.import_id);
-      if (p) {
-        pending.current.delete(d.import_id);
-        finishImport(p, d);
-        return;
-      }
-      if (starting.current > 0) {
-        earlyDone.current.set(d.import_id, d);
-        if (earlyDone.current.size > 20) earlyDone.current.delete(earlyDone.current.keys().next().value!);
-      }
-    });
-    return () => { off1(); off2(); };
+    trackerRef.current = tracker;
+    return () => { tracker.dispose(); trackerRef.current = undefined; };
   }, [finishImport]);
 
   const shelve = useCallback(async (it: FeedItemView) => {
@@ -179,29 +184,34 @@ export function useFeedBrowser<F extends FeedFilter>({
     open: boolean,
     source: Params<'documents.import'>['source'],
     initialLabel: string,
+    opts?: ImportItemOptions,
   ) => {
-    if (it.document_id && open) { navRef.current(`/read/${it.document_id}`); return; }
-    if (it.document_id) { await shelve(it); return; }
-    if (busy[it.id]) return;
-    starting.current++;
+    const shelveDoc = opts?.shelve ?? !open;
+    const markSeen = opts?.markSeen ?? (open || shelveDoc);
+    if (it.document_id && open && !opts?.download) {
+      if (it.state === 'new' && markSeen) {
+        setItems(cur => cur?.map(i => (i.id === it.id ? { ...i, state: 'seen' } : i)));
+        void rpc.call('feeds.mark', { ids: [it.id], state: 'seen' }).catch(() => undefined);
+      }
+      navRef.current(`/read/${it.document_id}`);
+      return;
+    }
+    if (it.document_id && !open && shelveDoc && !opts?.download && !opts?.favorite) { await shelve(it); return; }
+    if (busy[it.id] || !trackerRef.current) return;
     setBusy(b => ({ ...b, [it.id]: initialLabel }));
     try {
-      const { import_id } = await rpc.call('documents.import', { source, shelve: !open });
-      const entry = { item: it.id, open };
-      const early = earlyDone.current.get(import_id);
-      if (early) {
-        earlyDone.current.delete(import_id);
-        finishImport(entry, early);
-      } else {
-        pending.current.set(import_id, entry);
-      }
+      await trackerRef.current.start({
+        source,
+        shelve: shelveDoc,
+        ...(opts?.favorite ? { favorite: true } : {}),
+        ...(opts?.download ? { download: true } : {}),
+        ...(markSeen ? {} : { mark_seen: false }),
+      }, { item: it.id, open, shelve: shelveDoc, favorite: opts?.favorite, download: opts?.download, markSeen });
     } catch (e) {
       setBusy(b => { const n = { ...b }; delete n[it.id]; return n; });
       toast(errorInfo(e).message, { kind: 'err' });
-    } finally {
-      starting.current = Math.max(0, starting.current - 1);
     }
-  }, [busy, shelve, finishImport]);
+  }, [busy, shelve]);
 
   const dismiss = useCallback(async (it: FeedItemView) => {
     const startedKey = keyRef.current;
@@ -235,6 +245,7 @@ export function useFeedBrowser<F extends FeedFilter>({
     feedId,
     folder,
     feeds,
+    feedsLoaded,
     items,
     setItems,
     count,

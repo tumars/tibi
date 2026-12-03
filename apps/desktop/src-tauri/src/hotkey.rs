@@ -30,6 +30,7 @@ pub fn parse_preset(preset: &str) -> Option<(u32, u32)> {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn is_valid_preset(preset: &str) -> bool {
     let norm = preset.trim().to_ascii_lowercase();
     matches!(norm.as_str(), "" | "off" | "none") || parse_preset(&norm).is_some()
@@ -102,7 +103,6 @@ mod mac {
         ) -> OSStatus;
     }
 
-    #[derive(Default)]
     struct HotKeySlot {
         handler_installed: bool,
         hotkey_ref: usize,
@@ -110,11 +110,11 @@ mod mac {
     }
 
     static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
-    static SLOT: OnceLock<Mutex<HotKeySlot>> = OnceLock::new();
-
-    fn slot() -> &'static Mutex<HotKeySlot> {
-        SLOT.get_or_init(|| Mutex::new(HotKeySlot::default()))
-    }
+    static SLOT: Mutex<HotKeySlot> = Mutex::new(HotKeySlot {
+        handler_installed: false,
+        hotkey_ref: 0,
+        active_target: None,
+    });
 
     extern "C" fn on_hotkey_event(
         _next: EventHandlerCallRef,
@@ -145,20 +145,19 @@ mod mac {
 
     /// 在主线程注册或取消全局快捷键。返回当前生效的 preset（"off" 表示未启用）。
     pub fn apply(app: &AppHandle, preset: &str) -> Result<String, String> {
-        if !is_valid_preset(preset) {
-            return Err(format!("不支持的快捷键组合：{preset}"));
-        }
-        let _ = APP_HANDLE.set(app.clone());
-        let normalized = if parse_preset(preset).is_none() {
-            "off".to_string()
+        let norm = preset.trim().to_ascii_lowercase();
+        let (normalized, target) = if matches!(norm.as_str(), "" | "off" | "none") {
+            ("off".to_string(), None)
+        } else if let Some(parsed) = parse_preset(&norm) {
+            (norm, Some(parsed))
         } else {
-            preset.trim().to_ascii_lowercase()
+            return Err(format!("不支持的快捷键组合：{preset}"));
         };
-        let target = parse_preset(&normalized);
+        let _ = APP_HANDLE.set(app.clone());
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
         let norm_for_main = normalized.clone();
         app.run_on_main_thread(move || {
-            let mut guard = crate::lock_or_recover(slot());
+            let mut guard = crate::lock_or_recover(&SLOT);
             let prev_target = guard.active_target;
             unsafe {
                 if guard.hotkey_ref != 0 {

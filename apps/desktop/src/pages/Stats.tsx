@@ -33,16 +33,20 @@ export function Stats() {
   const goal = useCore(s => s.goal); const modelOk = useCore(s => !!s.status?.models.ok);
 
   useEffect(() => {
-    void rpc.call('stats.summary', { range }).then(r => { setSum(r); setUpdatedAt(new Date()); }, () => undefined);
-    void rpc.call('stats.series', { metrics: ['mastered'], days: range }).then(setMastered, () => undefined);
-    void rpc.call('stats.genres', { range }).then(setGenres, () => undefined);
+    let alive = true;
+    void rpc.call('stats.summary', { range }).then(r => { if (alive) { setSum(r); setUpdatedAt(new Date()); } }, () => undefined);
+    void rpc.call('stats.series', { metrics: ['mastered'], days: range }).then(r => { if (alive) setMastered(r); }, () => undefined);
+    void rpc.call('stats.genres', { range }).then(r => { if (alive) setGenres(r); }, () => undefined);
+    return () => { alive = false; };
   }, [range]);
   useEffect(() => {
-    void rpc.call('stats.series', { metrics: ['minutes', 'words'], days: 30 }).then(setDaily, () => undefined);
-    void rpc.call('stats.series', { metrics: ['minutes', 'reviews'], days: 182 }).then(setCal, () => undefined);
-    void rpc.call('stats.retention', { weeks: 12 }).then(setRet, () => undefined);
-    void rpc.call('stats.forecast', { days: 14 }).then(setFc, () => undefined);
-    void rpc.call('stats.stages', {}).then(r => setStages(r.stages), () => undefined);
+    let alive = true;
+    void rpc.call('stats.series', { metrics: ['minutes', 'words'], days: 30 }).then(r => { if (alive) setDaily(r); }, () => undefined);
+    void rpc.call('stats.series', { metrics: ['minutes', 'reviews'], days: 182 }).then(r => { if (alive) setCal(r); }, () => undefined);
+    void rpc.call('stats.retention', { weeks: 12 }).then(r => { if (alive) setRet(r); }, () => undefined);
+    void rpc.call('stats.forecast', { days: 14 }).then(r => { if (alive) setFc(r); }, () => undefined);
+    void rpc.call('stats.stages', {}).then(r => { if (alive) setStages(r.stages); }, () => undefined);
+    return () => { alive = false; };
   }, []);
   const loadInsight = useCallback(async (regenerate = false) => {
     if (!modelOk) { setIns({ state: 'nomodel' }); return; }
@@ -118,7 +122,10 @@ export function Stats() {
             </section>
             <section>
               <SectionHeader title={tl('按类型阅读量')} meta={RANGE_LABEL[range]} />
-              {genres.length ? <div className="grows">{genres.map(g => { const max = Math.max(...genres.map(x => x.words), 1); return <Fragment key={g.genre}><span>{GENRE_NAMES[g.genre] ?? g.genre}</span><div className="gbar"><i style={{ width: `${(g.words / max) * 100}%` }} /></div><span className="lbl">{tl('{words} 词', { words: g.words.toLocaleString() })}</span></Fragment>; })}</div> : <p className="lbl">{tl('暂无阅读记录。')}</p>}
+              {genres.length ? (() => {
+                const max = Math.max(...genres.map(x => x.words), 1);
+                return <div className="grows">{genres.map(g => <Fragment key={g.genre}><span>{GENRE_NAMES[g.genre] ?? g.genre}</span><div className="gbar"><i style={{ width: `${(g.words / max) * 100}%` }} /></div><span className="lbl">{tl('{words} 词', { words: g.words.toLocaleString() })}</span></Fragment>)}</div>;
+              })() : <p className="lbl">{tl('暂无阅读记录。')}</p>}
             </section>
           </div>
 
